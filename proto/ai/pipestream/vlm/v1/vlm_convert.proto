@@ -130,6 +130,73 @@ message ConvertOptions {
   // response format; a double or triple pass with any other format fails
   // INVALID_ARGUMENT. Unset means the single page pass.
   NemotronParseOptions nemotron_parse = 11;
+
+  // docling's DocLangOptions (slim 2.155.0). Selects page tasks for models
+  // using RESPONSE_FORMAT_DOCLANG (such as Granite Docling v2). Unset, or
+  // set without doclang_tasks, converts the full page ("<doclang>"). Setting
+  // doclang_tasks with any response format other than RESPONSE_FORMAT_DOCLANG,
+  // or setting an empty doclang_tasks wrapper, fails INVALID_ARGUMENT before
+  // any page is read.
+  DocLangOptions doclang = 12;
+}
+
+// Page-task options for DocLang models, mirroring docling's DocLangOptions.
+message DocLangOptions {
+  // Tasks to extract on each page. Omit this field for None (full-page
+  // conversion).
+  DocLangTaskSelection doclang_tasks = 1;
+}
+
+// Task list wrapper distinguishing None (absent on DocLangOptions) from an
+// explicit task list. Known tasks go in values; values_raw carries task
+// names forwarded verbatim by callers. Setting both values and values_raw,
+// leaving both empty when the wrapper is present, or passing an unknown
+// task fails INVALID_ARGUMENT. Duplicates collapse in first-seen order.
+message DocLangTaskSelection {
+  // Typed DocLang tasks to extract on each page.
+  repeated DocLangTask values = 1;
+  // Raw DocLang task names ("ocr", "table", ...); mutually exclusive with
+  // values. Unknown names are rejected with INVALID_ARGUMENT.
+  repeated string values_raw = 2;
+}
+
+// Tasks supported by Granite Docling v2 on a page ("<doclang> [<task>, ...]"),
+// numbered identically to docling-serve and gRParse.
+enum DocLangTask {
+  // Invalid in a task list; rejected with INVALID_ARGUMENT.
+  DOC_LANG_TASK_UNSPECIFIED = 0;
+  // Optical character recognition text extraction ("ocr").
+  DOC_LANG_TASK_OCR = 1;
+  // Page layout bounding boxes ("layout").
+  DOC_LANG_TASK_LAYOUT = 2;
+  // Table structure and content ("table").
+  DOC_LANG_TASK_TABLE = 3;
+  // Picture regions ("picture").
+  DOC_LANG_TASK_PICTURE = 4;
+  // Detailed picture descriptions ("detailed").
+  DOC_LANG_TASK_DETAILED = 5;
+  // Mathematical formulas ("formula").
+  DOC_LANG_TASK_FORMULA = 6;
+  // Code blocks ("code").
+  DOC_LANG_TASK_CODE = 7;
+  // Captions ("caption").
+  DOC_LANG_TASK_CAPTION = 8;
+  // Section headers ("section_header").
+  DOC_LANG_TASK_SECTION_HEADER = 9;
+  // Lists ("list").
+  DOC_LANG_TASK_LIST = 10;
+  // Footnotes ("footnote").
+  DOC_LANG_TASK_FOOTNOTE = 11;
+  // Page headers ("page_header").
+  DOC_LANG_TASK_PAGE_HEADER = 12;
+  // Page footers ("page_footer").
+  DOC_LANG_TASK_PAGE_FOOTER = 13;
+  // Chemical SMILES strings ("smiles").
+  DOC_LANG_TASK_SMILES = 14;
+  // Picture classification ("classification").
+  DOC_LANG_TASK_CLASSIFICATION = 15;
+  // Picture description ("description").
+  DOC_LANG_TASK_DESCRIPTION = 16;
 }
 
 // How Nemotron Parse 3.5 reads a page, mirroring docling's
@@ -198,6 +265,12 @@ enum VlmPreset {
   // Cohere Labs North Micro Vision Instruct (2.4B, Apache 2.0), the open
   // base of Cohere's document parser; markdown output.
   VLM_PRESET_NORTH_MICRO_VISION = 10;
+  // IBM Granite Docling v2 500M (ibm-granite/granite-docling-v2-500m);
+  // DocLang output, 8192 max tokens.
+  VLM_PRESET_GRANITE_DOCLING_V2_500M = 11;
+  // IBM Granite Docling v2 2B (ibm-granite/granite-docling-v2-2b);
+  // DocLang output, 16384 max tokens.
+  VLM_PRESET_GRANITE_DOCLING_V2_2B = 12;
 }
 
 // Model response formats, every member of docling's ResponseFormat as of

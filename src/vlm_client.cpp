@@ -513,6 +513,9 @@ VlmResult generate(const VlmCall& call) {
         if (sampling.skip_special_tokens) {
             body["skip_special_tokens"] = *sampling.skip_special_tokens;
         }
+        if (sampling.include_stop_str_in_output) {
+            body["include_stop_str_in_output"] = *sampling.include_stop_str_in_output;
+        }
         payload = body.dump();
     }
     httplib::Headers headers;

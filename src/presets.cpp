@@ -2,12 +2,59 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string_view>
 
 namespace vlm {
 
 namespace {
 
 namespace vlmv1 = ai::pipestream::vlm::v1;
+
+constexpr const char* kDocLangPagePrompt = "<doclang>";
+constexpr const char* kGraniteV2Repo500m = "ibm-granite/granite-docling-v2-500m";
+constexpr const char* kGraniteV2Repo2b = "ibm-granite/granite-docling-v2-2b";
+
+struct NamedDocLangTask {
+    std::string_view name;
+    vlmv1::DocLangTask task;
+};
+
+constexpr NamedDocLangTask kDocLangTasks[] = {
+    {"ocr", vlmv1::DOC_LANG_TASK_OCR},
+    {"layout", vlmv1::DOC_LANG_TASK_LAYOUT},
+    {"table", vlmv1::DOC_LANG_TASK_TABLE},
+    {"picture", vlmv1::DOC_LANG_TASK_PICTURE},
+    {"detailed", vlmv1::DOC_LANG_TASK_DETAILED},
+    {"formula", vlmv1::DOC_LANG_TASK_FORMULA},
+    {"code", vlmv1::DOC_LANG_TASK_CODE},
+    {"caption", vlmv1::DOC_LANG_TASK_CAPTION},
+    {"section_header", vlmv1::DOC_LANG_TASK_SECTION_HEADER},
+    {"list", vlmv1::DOC_LANG_TASK_LIST},
+    {"footnote", vlmv1::DOC_LANG_TASK_FOOTNOTE},
+    {"page_header", vlmv1::DOC_LANG_TASK_PAGE_HEADER},
+    {"page_footer", vlmv1::DOC_LANG_TASK_PAGE_FOOTER},
+    {"smiles", vlmv1::DOC_LANG_TASK_SMILES},
+    {"classification", vlmv1::DOC_LANG_TASK_CLASSIFICATION},
+    {"description", vlmv1::DOC_LANG_TASK_DESCRIPTION},
+};
+
+std::optional<std::string_view> doclang_task_name(vlmv1::DocLangTask task) {
+    for (const auto& entry : kDocLangTasks) {
+        if (entry.task == task) {
+            return entry.name;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<vlmv1::DocLangTask> doclang_task_from_name(std::string_view name) {
+    for (const auto& entry : kDocLangTasks) {
+        if (entry.name == name) {
+            return entry.task;
+        }
+    }
+    return std::nullopt;
+}
 
 const std::vector<PresetSpec> kPresets = {
     {vlmv1::VLM_PRESET_SMOLDOCLING, "smoldocling", "HuggingFaceTB/SmolDocling-256M-preview",
@@ -37,6 +84,10 @@ const std::vector<PresetSpec> kPresets = {
      "paragraph, list and table (tables as markdown tables), and transcribe "
      "the text exactly; do not summarize or describe.",
      vlmv1::RESPONSE_FORMAT_MARKDOWN, {}, 8192},
+    {vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M, "granite-docling-v2-500m", kGraniteV2Repo500m,
+     kDocLangPagePrompt, vlmv1::RESPONSE_FORMAT_DOCLANG, {"</doclang>", "<|end_of_text|>"}, 8192},
+    {vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B, "granite-docling-v2-2b", kGraniteV2Repo2b,
+     kDocLangPagePrompt, vlmv1::RESPONSE_FORMAT_DOCLANG, {"</doclang>", "<|end_of_text|>"}, 16384},
 };
 
 }  // namespace
@@ -129,6 +180,91 @@ bool response_format_served(vlmv1::ResponseFormat format) {
     return vlmv1::ResponseFormat_IsValid(format) &&
            format != vlmv1::RESPONSE_FORMAT_UNSPECIFIED &&
            format != vlmv1::RESPONSE_FORMAT_MINERU2;
+}
+
+bool resolve_doclang_prompt(const vlmv1::DocLangOptions& doclang, vlmv1::ResponseFormat format,
+                            std::string* prompt_override, std::string* error) {
+    prompt_override->clear();
+    if (!doclang.has_doclang_tasks()) {
+        return true;
+    }
+    const vlmv1::DocLangTaskSelection& tasks = doclang.doclang_tasks();
+    if (tasks.values_size() > 0 && tasks.values_raw_size() > 0) {
+        *error = "doclang.doclang_tasks.values and values_raw are mutually exclusive";
+        return false;
+    }
+    if (tasks.values_size() == 0 && tasks.values_raw_size() == 0) {
+        *error =
+            "doclang.doclang_tasks must name at least one task; omit doclang_tasks to convert "
+            "the full page";
+        return false;
+    }
+    std::vector<vlmv1::DocLangTask> unique;
+    auto push_unique = [&unique](vlmv1::DocLangTask task) {
+        if (std::ranges::find(unique, task) == unique.end()) {
+            unique.push_back(task);
+        }
+    };
+    for (int i = 0; i < tasks.values_size(); ++i) {
+        const auto value = tasks.values(i);
+        if (!doclang_task_name(value).has_value()) {
+            *error = "unknown doclang.doclang_tasks.values[" + std::to_string(i) +
+                     "] value: " + std::to_string(static_cast<int>(value));
+            return false;
+        }
+        push_unique(value);
+    }
+    for (int i = 0; i < tasks.values_raw_size(); ++i) {
+        const auto parsed = doclang_task_from_name(tasks.values_raw(i));
+        if (!parsed.has_value()) {
+            *error = "unknown doclang.doclang_tasks.values_raw[" + std::to_string(i) +
+                     "] value: \"" + tasks.values_raw(i) + "\"";
+            return false;
+        }
+        push_unique(*parsed);
+    }
+    if (format != vlmv1::RESPONSE_FORMAT_DOCLANG) {
+        *error = "doclang.doclang_tasks needs response format RESPONSE_FORMAT_DOCLANG, not " +
+                 vlmv1::ResponseFormat_Name(format);
+        return false;
+    }
+    std::string built = std::string(kDocLangPagePrompt) + " [";
+    for (size_t i = 0; i < unique.size(); ++i) {
+        if (i > 0) {
+            built += ", ";
+        }
+        built += "<";
+        built += *doclang_task_name(unique[i]);
+        built += ">";
+    }
+    built += "]";
+    *prompt_override = std::move(built);
+    return true;
+}
+
+void apply_granite_docling_v2_settings(const vlmv1::ConvertOptions& options, bool prompt_given,
+                                       VlmCall* call) {
+    const bool preset_500m =
+        options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M ||
+        (options.preset() == vlmv1::VLM_PRESET_RAW && call->model == kGraniteV2Repo500m);
+    const bool preset_2b =
+        options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B ||
+        (options.preset() == vlmv1::VLM_PRESET_RAW && call->model == kGraniteV2Repo2b);
+    if (!preset_500m && !preset_2b) {
+        return;
+    }
+    if (options.preset() == vlmv1::VLM_PRESET_RAW) {
+        if (!prompt_given) {
+            call->prompt = kDocLangPagePrompt;
+        }
+        if (call->stop.empty()) {
+            call->stop = {"</doclang>", "<|end_of_text|>"};
+        }
+        call->max_tokens = preset_2b ? 16384 : 8192;
+    }
+    call->sampling.temperature = 0.0;
+    call->sampling.skip_special_tokens = false;
+    call->sampling.include_stop_str_in_output = true;
 }
 
 }  // namespace vlm

@@ -271,6 +271,16 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     if (!nemotron_error.empty()) {
         return client_error(grpc::StatusCode::INVALID_ARGUMENT, nemotron_error);
     }
+    std::string doclang_prompt;
+    if (options.has_doclang()) {
+        std::string doclang_error;
+        if (!resolve_doclang_prompt(options.doclang(), format, &doclang_prompt, &doclang_error)) {
+            return client_error(grpc::StatusCode::INVALID_ARGUMENT, doclang_error);
+        }
+        if (!doclang_prompt.empty() && options.prompt().empty()) {
+            prompt = doclang_prompt;
+        }
+    }
     const size_t concurrency =
         options.concurrency() == 0
             ? config_.concurrency
@@ -686,6 +696,9 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         if (format == vlmv1::RESPONSE_FORMAT_NEMOTRON_PARSE_V3_5) {
             apply_nemotron_page_settings(&call, !options.prompt().empty());
         }
+        apply_granite_docling_v2_settings(options,
+                                          !options.prompt().empty() || !doclang_prompt.empty(),
+                                          &call);
         jobs.push(PageJob{
             .image = std::move(*request.mutable_page_image()),
             .call = std::move(call),

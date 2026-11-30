@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "ai/pipestream/vlm/v1/vlm_convert.pb.h"
+#include "vlm_client.h"
 
 namespace vlm {
 
@@ -58,5 +59,20 @@ std::string docling_response_format_name(ai::pipestream::vlm::v1::ResponseFormat
 // format except MINERU2 (a two-pass protocol this one-call-per-page
 // service does not drive).
 bool response_format_served(ai::pipestream::vlm::v1::ResponseFormat format);
+
+// Validates ConvertOptions.doclang against `format` and builds docling's
+// "<doclang> [<task>, ...]" prompt when doclang_tasks is present. Leaves
+// `prompt_override` empty when doclang or doclang_tasks is unset (full page).
+// Returns false and populates `error` on invalid options.
+bool resolve_doclang_prompt(const ai::pipestream::vlm::v1::DocLangOptions& doclang,
+                            ai::pipestream::vlm::v1::ResponseFormat format,
+                            std::string* prompt_override, std::string* error);
+
+// Applies docling's Granite Docling v2 generation settings (stop strings
+// "</doclang>" and "<|end_of_text|>", temperature 0.0, skip_special_tokens
+// false, include_stop_str_in_output true, and 8192/16384 max_tokens) when
+// the preset or model repository names Granite Docling v2.
+void apply_granite_docling_v2_settings(const ai::pipestream::vlm::v1::ConvertOptions& options,
+                                       bool prompt_given, VlmCall* call);
 
 }  // namespace vlm

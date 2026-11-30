@@ -31,6 +31,7 @@ VlmCall stage_call(const VlmCall& page, Stage stage) {
         .top_k = 50,
         .repetition_penalty = stage == Stage::kCrop ? 1.0 : 1.05,
         .skip_special_tokens = false,
+        .include_stop_str_in_output = std::nullopt,
     };
     // The merged page drops them, so no stage asks for them.
     call.logprobs = false;
@@ -86,6 +87,7 @@ void apply_nemotron_page_settings(VlmCall* call, bool prompt_given) {
         .top_k = 1,
         .repetition_penalty = 1.1,
         .skip_special_tokens = false,
+        .include_stop_str_in_output = std::nullopt,
     };
 }
 

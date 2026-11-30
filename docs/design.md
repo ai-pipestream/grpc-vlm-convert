@@ -558,7 +558,15 @@ Generation parameters come from the preset table in `src/presets.cpp`:
 the two DocTags presets send explicit stop sequences, one
 `stop: ["</doctag>", "<end_of_utterance>"]` with `max_tokens` 4096 and
 the other `stop: ["</doctag>", "<|end_of_text|>"]` with `max_tokens`
-8192; every other preset omits `stop` and uses 4096. The
+8192; Granite Docling v2 (`VLM_PRESET_GRANITE_DOCLING_V2_500M` and
+`VLM_PRESET_GRANITE_DOCLING_V2_2B`, or `VLM_PRESET_RAW` naming their
+`ibm-granite/granite-docling-v2-*` repositories) sends
+`stop: ["</doclang>", "<|end_of_text|>"]`, `temperature: 0.0`,
+`skip_special_tokens: false`, `include_stop_str_in_output: true`, and
+`max_tokens` 8192 (500M) or 16384 (2B), with `ConvertOptions.doclang`
+building docling's `<doclang> [<task>, ...]` page prompt when tasks are
+selected; every other preset omits `stop` and uses 4096 (8192 for North
+Micro Vision). The
 `nemotron_parse_v3_5` format brings docling's own page settings with it,
 whatever the preset (section 3, Nemotron Parse double and triple pass).
 

@@ -46,6 +46,7 @@ struct VlmCall {
         // vLLM extensions to the OpenAI request.
         std::optional<double> repetition_penalty;
         std::optional<bool> skip_special_tokens;
+        std::optional<bool> include_stop_str_in_output;
     };
     Sampling sampling{};
     // PNG-encoded page raster, viewed rather than copied: the caller keeps

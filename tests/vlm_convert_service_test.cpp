@@ -177,6 +177,12 @@ struct FakeVlm {
                 content =
                     "[{\"bbox\": [10, 10, 200, 40], \"category\": \"Title\", \"text\": "
                     "\"# Dots Title\"}]";
+            } else if (png.contains("DOCLANGPAGE")) {
+                content =
+                    "<doclang><default_resolution width=\"512\" height=\"512\"/>"
+                    "<heading level=\"1\"><location value=\"0\"/><location value=\"0\"/>"
+                    "<location value=\"256\"/><location value=\"51\"/>Granite v2 Title</heading>"
+                    "<text>Body paragraph.</text></doclang>";
             } else if (png.contains("DOTSPROSE")) {
                 content = "I cannot read this page.";
             } else if (png.contains("BLANKREPLY")) {
@@ -621,6 +627,135 @@ void verify_stop_and_max_tokens(const std::shared_ptr<grpc::Channel>& channel, F
     body = fake->last_request();
     require(body["max_tokens"] == 4096, "markdown presets keep the 4096 default");
     require(!body.contains("stop"), "presets without stop strings omit the parameter");
+}
+
+void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& channel,
+                                         FakeVlm* fake) {
+    // Typed presets 11 and 12: repo ids, stop strings, max_tokens, and sampling.
+    for (const auto& [preset, repo, tokens] : {
+             std::tuple{vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M,
+                        "ibm-granite/granite-docling-v2-500m", 8192},
+             std::tuple{vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B,
+                        "ibm-granite/granite-docling-v2-2b", 16384},
+         }) {
+        vlmv1::ConvertOptions opts;
+        opts.set_preset(preset);
+        Collected out = convert(channel, opts, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(repo) + " converts: " + out.status.error_message());
+        require(out.documents[0].document().texts_size() == 2 &&
+                    out.documents[0].document().texts(0).has_title(),
+                std::string(repo) + " maps DocLang items");
+        const nlohmann::json body = fake->last_request();
+        require(body["model"] == repo, "preset sends repo id");
+        require(body["messages"][0]["content"][0]["text"] == "<doclang>",
+                "full-page prompt is <doclang>");
+        require(body["max_tokens"] == tokens, "preset max_tokens");
+        require(body["stop"].is_array() && body["stop"].size() == 2 &&
+                    body["stop"][0] == "</doclang>" && body["stop"][1] == "<|end_of_text|>",
+                "preset stop strings");
+        require(body["temperature"] == 0.0 && body["skip_special_tokens"] == false &&
+                    body["include_stop_str_in_output"] == true,
+                "preset Granite Docling v2 generation settings");
+    }
+
+    // Raw repo id with RESPONSE_FORMAT_DOCLANG receives the same generation settings.
+    {
+        vlmv1::ConvertOptions raw;
+        raw.set_preset(vlmv1::VLM_PRESET_RAW);
+        raw.set_preset_raw("ibm-granite/granite-docling-v2-500m");
+        raw.set_response_format(vlmv1::RESPONSE_FORMAT_DOCLANG);
+        Collected out = convert(channel, raw, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                "raw Granite v2 repo converts: " + out.status.error_message());
+        const nlohmann::json body = fake->last_request();
+        require(body["model"] == "ibm-granite/granite-docling-v2-500m" &&
+                    body["max_tokens"] == 8192 && body["skip_special_tokens"] == false &&
+                    body["include_stop_str_in_output"] == true &&
+                    body["stop"][0] == "</doclang>",
+                "raw Granite v2 repo carries stop strings and token budget");
+    }
+
+    // Typed DocLang task list: duplicates collapsed, formatted as <doclang> [<task>, ...].
+    {
+        vlmv1::ConvertOptions tasks_opts;
+        tasks_opts.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+        auto* sel = tasks_opts.mutable_doclang()->mutable_doclang_tasks();
+        sel->add_values(vlmv1::DOC_LANG_TASK_OCR);
+        sel->add_values(vlmv1::DOC_LANG_TASK_TABLE);
+        sel->add_values(vlmv1::DOC_LANG_TASK_OCR);
+        Collected out = convert(channel, tasks_opts, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                "typed doclang tasks convert: " + out.status.error_message());
+        require(fake->last_request()["messages"][0]["content"][0]["text"] ==
+                    "<doclang> [<ocr>, <table>]",
+                "typed doclang tasks build the deduplicated prompt");
+    }
+
+    // Raw task names and omitted doclang_tasks (None = full page).
+    {
+        vlmv1::ConvertOptions raw_tasks;
+        raw_tasks.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+        auto* sel = raw_tasks.mutable_doclang()->mutable_doclang_tasks();
+        sel->add_values_raw("section_header");
+        sel->add_values_raw("table");
+        Collected out = convert(channel, raw_tasks, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok(), "raw doclang tasks convert");
+        require(fake->last_request()["messages"][0]["content"][0]["text"] ==
+                    "<doclang> [<section_header>, <table>]",
+                "raw doclang tasks build the prompt");
+
+        vlmv1::ConvertOptions full_page;
+        full_page.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+        full_page.mutable_doclang();  // doclang_tasks omitted -> None (full page)
+        out = convert(channel, full_page, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok(), "omitted doclang_tasks converts full page");
+        require(fake->last_request()["messages"][0]["content"][0]["text"] == "<doclang>",
+                "omitted doclang_tasks keeps <doclang>");
+    }
+
+    // Rejections never call the model.
+    const long calls_before = fake->calls.load();
+    {
+        vlmv1::ConvertOptions empty_list;
+        empty_list.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+        empty_list.mutable_doclang()->mutable_doclang_tasks();
+        require(convert(channel, empty_list, {page(1, "DOCLANGPAGE")}).status.error_code() ==
+                    grpc::StatusCode::INVALID_ARGUMENT,
+                "empty doclang_tasks is INVALID_ARGUMENT");
+
+        vlmv1::ConvertOptions mixed;
+        mixed.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+        mixed.mutable_doclang()->mutable_doclang_tasks()->add_values(vlmv1::DOC_LANG_TASK_OCR);
+        mixed.mutable_doclang()->mutable_doclang_tasks()->add_values_raw("table");
+        require(convert(channel, mixed, {page(1, "DOCLANGPAGE")}).status.error_code() ==
+                    grpc::StatusCode::INVALID_ARGUMENT,
+                "mixed values and values_raw is INVALID_ARGUMENT");
+
+        vlmv1::ConvertOptions unspecified;
+        unspecified.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+        unspecified.mutable_doclang()->mutable_doclang_tasks()->add_values(
+            vlmv1::DOC_LANG_TASK_UNSPECIFIED);
+        require(convert(channel, unspecified, {page(1, "DOCLANGPAGE")}).status.error_code() ==
+                    grpc::StatusCode::INVALID_ARGUMENT,
+                "DOC_LANG_TASK_UNSPECIFIED is INVALID_ARGUMENT");
+
+        vlmv1::ConvertOptions unknown_raw;
+        unknown_raw.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+        unknown_raw.mutable_doclang()->mutable_doclang_tasks()->add_values_raw("not_a_task");
+        require(convert(channel, unknown_raw, {page(1, "DOCLANGPAGE")}).status.error_code() ==
+                    grpc::StatusCode::INVALID_ARGUMENT,
+                "unknown raw task name is INVALID_ARGUMENT");
+
+        vlmv1::ConvertOptions wrong_format;
+        wrong_format.set_preset(vlmv1::VLM_PRESET_DEEPSEEK_OCR);
+        wrong_format.mutable_doclang()->mutable_doclang_tasks()->add_values(
+            vlmv1::DOC_LANG_TASK_OCR);
+        require(convert(channel, wrong_format, {page(1, "MDPAGE1")}).status.error_code() ==
+                    grpc::StatusCode::INVALID_ARGUMENT,
+                "doclang tasks on non-DOCLANG format is INVALID_ARGUMENT");
+    }
+    require(fake->calls.load() == calls_before, "rejected doclang options never call the model");
 }
 
 // Alternate readings: one JSON key out, hypotheses back on the fragment's
@@ -1416,7 +1551,7 @@ void verify_service_info(const std::shared_ptr<grpc::Channel>& channel,
     require(stub->GetServiceInfo(&context, request, &info).ok(), "GetServiceInfo OK");
     require(!info.version().empty(), "version reported");
     require(info.endpoint() == endpoint, "endpoint reported");
-    require(info.presets_size() == 9, "all built-in presets reported by default");
+    require(info.presets_size() == 11, "all built-in presets reported by default");
     require(info.response_formats_size() == 12 &&
                 info.response_formats(0) == vlmv1::RESPONSE_FORMAT_DOCTAGS &&
                 info.response_formats(11) == vlmv1::RESPONSE_FORMAT_NEMOTRON_PARSE_V3_5,
@@ -1484,6 +1619,7 @@ int main() {
         verify_markdown_and_raw_fallback(server.channel);
         verify_response_format_raw(server.channel, &fake);
         verify_stop_and_max_tokens(server.channel, &fake);
+        verify_granite_v2_and_doclang_tasks(server.channel, &fake);
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);
         verify_truncated_generation(server.channel);
