@@ -565,6 +565,13 @@ void verify_mineru2_unsupported() {
             "lightonocr_markdown: not mapped");
     require(error.find("lightonocr_markdown") != std::string::npos,
             "lightonocr_markdown: typed message, got: " + error);
+
+    error.clear();
+    require(!vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_UNLIMITED_OCR2, "anything",
+                                        page_context(), &doc, &error),
+            "unlimited_ocr2: not mapped");
+    require(error.find("unlimited_ocr2") != std::string::npos,
+            "unlimited_ocr2: typed message, got: " + error);
 }
 
 }  // namespace
