@@ -323,6 +323,10 @@ enum ResponseFormat {
   // mapped into Document items: a request naming it fails UNIMPLEMENTED
   // before a page is read, and GetServiceInfo does not advertise it.
   RESPONSE_FORMAT_SURYA_HTML = 14;
+  // docling "lightonocr_markdown" (#4789, v2.146.0). Not yet mapped into
+  // Document items: a request naming it fails UNIMPLEMENTED before a page
+  // is read, and GetServiceInfo does not advertise it.
+  RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN = 15;
 }
 
 // One rendered page, PNG-encoded, as the coordinator's CV path already

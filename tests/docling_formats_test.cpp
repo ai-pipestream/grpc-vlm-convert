@@ -558,6 +558,13 @@ void verify_mineru2_unsupported() {
             "surya_html: not mapped");
     require(error.find("surya_html") != std::string::npos,
             "surya_html: typed message, got: " + error);
+
+    error.clear();
+    require(!vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN, "anything",
+                                        page_context(), &doc, &error),
+            "lightonocr_markdown: not mapped");
+    require(error.find("lightonocr_markdown") != std::string::npos,
+            "lightonocr_markdown: typed message, got: " + error);
 }
 
 }  // namespace
