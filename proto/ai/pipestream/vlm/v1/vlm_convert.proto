@@ -327,6 +327,10 @@ enum ResponseFormat {
   // Document items: a request naming it fails UNIMPLEMENTED before a page
   // is read, and GetServiceInfo does not advertise it.
   RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN = 15;
+  // docling "unlimited_ocr2" (#5107, v2.146.0). Not yet mapped into
+  // Document items: a request naming it fails UNIMPLEMENTED before a page
+  // is read, and GetServiceInfo does not advertise it.
+  RESPONSE_FORMAT_UNLIMITED_OCR2 = 16;
 }
 
 // One rendered page, PNG-encoded, as the coordinator's CV path already

@@ -181,7 +181,8 @@ bool response_format_served(vlmv1::ResponseFormat format) {
            format != vlmv1::RESPONSE_FORMAT_UNSPECIFIED &&
            format != vlmv1::RESPONSE_FORMAT_MINERU2 &&
            format != vlmv1::RESPONSE_FORMAT_SURYA_HTML &&
-           format != vlmv1::RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN;
+           format != vlmv1::RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN &&
+           format != vlmv1::RESPONSE_FORMAT_UNLIMITED_OCR2;
 }
 
 bool resolve_doclang_prompt(const vlmv1::DocLangOptions& doclang, vlmv1::ResponseFormat format,

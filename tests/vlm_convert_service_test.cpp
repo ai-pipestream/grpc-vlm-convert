@@ -607,12 +607,24 @@ void verify_response_format_raw(const std::shared_ptr<grpc::Channel>& channel, F
     out = convert(channel, lighton_raw, {page(1, "PAGE1")});
     require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
             "lightonocr_markdown by its raw name is UNIMPLEMENTED");
+
+    vlmv1::ConvertOptions unlimited2;
+    unlimited2.set_response_format(vlmv1::RESPONSE_FORMAT_UNLIMITED_OCR2);
+    out = convert(channel, unlimited2, {page(1, "PAGE1")});
+    require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
+            "UNLIMITED_OCR2 is UNIMPLEMENTED");
+    vlmv1::ConvertOptions unlimited2_raw;
+    unlimited2_raw.set_response_format_raw("unlimited_ocr2");
+    out = convert(channel, unlimited2_raw, {page(1, "PAGE1")});
+    require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
+            "unlimited_ocr2 by its raw name is UNIMPLEMENTED");
     require(fake->calls.load() == calls_before, "rejected streams never call the model");
 
     for (const char* name : {"doctags", "markdown", "html", "otsl", "plaintext", "doclang",
                              "deepseekocr_markdown", "unlimited_ocr_markdown", "chandra_html",
                              "dots_json", "nemotron_parse_v2", "nemotron_parse_v3_5",
-                             "mineru2", "surya_html", "lightonocr_markdown"}) {
+                             "mineru2", "surya_html", "lightonocr_markdown",
+                             "unlimited_ocr2"}) {
         const auto format = vlm::response_format_from_docling(name);
         require(format.has_value() && vlm::docling_response_format_name(*format) == name,
                 std::string("docling name round-trips: ") + name);
