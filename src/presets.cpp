@@ -121,7 +121,7 @@ bool resolve_request(const vlmv1::ConvertOptions& options, std::string* model,
         *max_tokens = 4096;
     } else {
         vlmv1::VlmPreset preset = options.preset() == vlmv1::VLM_PRESET_UNSPECIFIED
-                                      ? vlmv1::VLM_PRESET_GRANITE_DOCLING
+                                      ? vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M
                                       : options.preset();
         spec = find_preset(preset);
         if (spec == nullptr) {
@@ -248,6 +248,7 @@ bool resolve_doclang_prompt(const vlmv1::DocLangOptions& doclang, vlmv1::Respons
 void apply_granite_docling_v2_settings(const vlmv1::ConvertOptions& options, bool prompt_given,
                                        VlmCall* call) {
     const bool preset_500m =
+        options.preset() == vlmv1::VLM_PRESET_UNSPECIFIED ||
         options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M ||
         (options.preset() == vlmv1::VLM_PRESET_RAW && call->model == kGraniteV2Repo500m);
     const bool preset_2b =

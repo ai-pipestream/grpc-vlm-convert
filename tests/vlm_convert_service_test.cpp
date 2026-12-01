@@ -299,6 +299,12 @@ void consume(Collected& out, const vlmv1::ConvertPagesResponse& event, bool uplo
     }
 }
 
+vlmv1::ConvertOptions doctags_options() {
+    vlmv1::ConvertOptions options;
+    options.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING);
+    return options;
+}
+
 // Drives one ConvertPages stream. hold_back > 0 withholds that many tail
 // pages until a PageDocument (or stream end) has been observed, proving
 // conversion runs during the upload.
@@ -451,7 +457,7 @@ struct LiveStream {
 };
 
 void verify_streaming_and_failure_isolation(const std::shared_ptr<grpc::Channel>& channel) {
-    vlmv1::ConvertOptions options;  // defaults: granite-docling, DocTags
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_concurrency(2);
     std::vector<vlmv1::PageImage> pages = {page(1, "PAGE1"), page(2, "FAIL2"), page(3, "PAGE3")};
     Collected out = convert(channel, options, pages, /*hold_back=*/2);
@@ -531,7 +537,7 @@ void verify_markdown_and_raw_fallback(const std::shared_ptr<grpc::Channel>& chan
 
     // The model answering outside its declared format yields PageRaw with
     // the text, not a stream failure.
-    vlmv1::ConvertOptions doctags;  // DocTags default
+    vlmv1::ConvertOptions doctags = doctags_options();
     Collected raw = convert(channel, doctags, {page(1, "RAWTEXT1")});
     require(raw.status.ok(), "mapping failure is not a stream failure");
     require(raw.documents.empty() && raw.raws.size() == 1, "PageRaw fallback");
@@ -635,7 +641,7 @@ void verify_response_format_raw(const std::shared_ptr<grpc::Channel>& channel, F
 // smoldocling carry their docling stop strings and token budgets;
 // presets without stop strings omit the parameter.
 void verify_stop_and_max_tokens(const std::shared_ptr<grpc::Channel>& channel, FakeVlm* fake) {
-    vlmv1::ConvertOptions granite;  // default preset
+    vlmv1::ConvertOptions granite = doctags_options();
     Collected out = convert(channel, granite, {page(1, "PAGE1")});
     require(out.status.ok(), "granite page OK: " + out.status.error_message());
     nlohmann::json body = fake->last_request();
@@ -665,15 +671,20 @@ void verify_stop_and_max_tokens(const std::shared_ptr<grpc::Channel>& channel, F
 
 void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& channel,
                                          FakeVlm* fake) {
-    // Typed presets 11 and 12: repo ids, stop strings, max_tokens, and sampling.
+    // Default (UNSPECIFIED) and typed presets 11 and 12: repo ids, stop strings,
+    // max_tokens, and sampling.
     for (const auto& [preset, repo, tokens] : {
+             std::tuple{vlmv1::VLM_PRESET_UNSPECIFIED,
+                        "ibm-granite/granite-docling-v2-500m", 8192},
              std::tuple{vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M,
                         "ibm-granite/granite-docling-v2-500m", 8192},
              std::tuple{vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B,
                         "ibm-granite/granite-docling-v2-2b", 16384},
          }) {
         vlmv1::ConvertOptions opts;
-        opts.set_preset(preset);
+        if (preset != vlmv1::VLM_PRESET_UNSPECIFIED) {
+            opts.set_preset(preset);
+        }
         Collected out = convert(channel, opts, {page(1, "DOCLANGPAGE")});
         require(out.status.ok() && out.documents.size() == 1,
                 std::string(repo) + " converts: " + out.status.error_message());
@@ -796,7 +807,7 @@ void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& c
 // body group. Nothing asks for them by default, and nothing carries them
 // when nothing asked.
 void verify_alternatives(const std::shared_ptr<grpc::Channel>& channel, FakeVlm* fake) {
-    vlmv1::ConvertOptions silent;
+    vlmv1::ConvertOptions silent = doctags_options();
     Collected out = convert(channel, silent, {page(1, "PAGE1")});
     require(out.status.ok(), "default page OK: " + out.status.error_message());
     require(!fake->last_request().contains("top_logprobs"),
@@ -804,7 +815,7 @@ void verify_alternatives(const std::shared_ptr<grpc::Channel>& channel, FakeVlm*
     require(!out.documents[0].document().body().meta().has_alternatives(),
             "a page nobody asked alternates for carries none");
 
-    vlmv1::ConvertOptions nbest;
+    vlmv1::ConvertOptions nbest = doctags_options();
     nbest.set_top_logprobs(2);
     out = convert(channel, nbest, {page(1, "PAGE1")});
     require(out.status.ok(), "n-best page OK: " + out.status.error_message());
@@ -842,7 +853,7 @@ void verify_alternatives(const std::shared_ptr<grpc::Channel>& channel, FakeVlm*
 // What the mapper cut to a cap rides beside the fragment on the wire; a
 // page with nothing cut carries no warning.
 void verify_page_warnings(const std::shared_ptr<grpc::Channel>& channel) {
-    vlmv1::ConvertOptions options;  // DocTags
+    vlmv1::ConvertOptions options = doctags_options();
     Collected out = convert(channel, options, {page(1, "WIDETABLE1"), page(2, "PAGE2")});
     require(out.status.ok() && out.documents.size() == 2, "both pages convert: " +
                                                             out.status.error_message());
@@ -913,7 +924,7 @@ void verify_unusable_layout_answers(const std::shared_ptr<grpc::Channel>& channe
 // a typed warning beside the fragment and a count in the trailer, not only
 // a stop reason inside each item's source list.
 void verify_truncated_generation(const std::shared_ptr<grpc::Channel>& channel) {
-    vlmv1::ConvertOptions options;  // DocTags
+    vlmv1::ConvertOptions options = doctags_options();
     Collected out = convert(channel, options,
                             {page(1, "PAGE1-CUTOFF"), page(2, "PAGE2"), page(3, "PAGE3-FILTERED"),
                              page(4, "RAWTEXT4-CUTOFF")});
@@ -958,7 +969,7 @@ void verify_truncated_generation(const std::shared_ptr<grpc::Channel>& channel) 
 // serves one model whatever it is asked for would otherwise have its
 // answers recorded under a name it never ran.
 void verify_unreported_model_is_not_invented(const std::shared_ptr<grpc::Channel>& channel) {
-    vlmv1::ConvertOptions options;  // DocTags, granite-docling
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_top_logprobs(2);
     Collected out = convert(channel, options, {page(1, "PAGE1-NOMODEL"), page(2, "PAGE2")});
     require(out.status.ok() && out.documents.size() == 2, "both pages convert: " +
@@ -994,7 +1005,7 @@ void verify_unreported_model_is_not_invented(const std::shared_ptr<grpc::Channel
 // not how a caller should tell a dead endpoint from a model that answered
 // in the wrong format.
 void verify_page_errors_are_typed(const std::shared_ptr<grpc::Channel>& channel) {
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     vlmv1::PageImage sizeless = page(6, "NOSIZE6");
     sizeless.set_width(0);
     sizeless.set_height(0);
@@ -1124,7 +1135,7 @@ void verify_logprobs_off(FakeVlm* fake) {
     config.endpoint = fake->endpoint();
     config.request_logprobs = false;
     TestServer server(config);
-    Collected out = convert(server.channel, vlmv1::ConvertOptions(), {page(1, "PAGE1")});
+    Collected out = convert(server.channel, doctags_options(), {page(1, "PAGE1")});
     require(out.status.ok(), "a page converts without logprobs: " + out.status.error_message());
     require(!fake->last_request().contains("logprobs"), "the parameter is omitted");
 
@@ -1138,7 +1149,8 @@ void verify_logprobs_off(FakeVlm* fake) {
     server.stop();
 }
 
-void verify_abort_on_error(const std::shared_ptr<grpc::Channel>& channel) {    vlmv1::ConvertOptions options;
+void verify_abort_on_error(const std::shared_ptr<grpc::Channel>& channel) {
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_abort_on_error(true);
     Collected out = convert(channel, options, {page(1, "PAGE1"), page(2, "FAIL2")});
     require(out.status.error_code() == grpc::StatusCode::ABORTED,
@@ -1215,7 +1227,7 @@ void verify_api_key_and_overrides(FakeVlm* fake) {
     config.vlm_api_key = vlm::Secret(key);
     {
         TestServer server(config);
-        vlmv1::ConvertOptions options;
+        vlmv1::ConvertOptions options = doctags_options();
         Collected out = convert(server.channel, options, {page(1, "PAGE1")});
         require(out.status.ok() && out.documents.size() == 1,
                 "keyed endpoint converts: " + out.status.error_message());
@@ -1266,7 +1278,7 @@ void verify_api_key_and_overrides(FakeVlm* fake) {
         TestServer server(config);
         // Same server, different URL (a query the fake ignores): an
         // override, so no key.
-        vlmv1::ConvertOptions options;
+        vlmv1::ConvertOptions options = doctags_options();
         options.set_endpoint(fake->endpoint() + "?tenant=b");
         Collected out = convert(server.channel, options, {page(1, "PAGE1")});
         require(out.status.ok(), "an allowed override converts: " + out.status.error_message());
@@ -1345,7 +1357,7 @@ void verify_stream_backpressure(FakeVlm* fake) {
     TestServer server(config);
     fake->hold_released = false;
 
-    LiveStream live(server.channel, vlmv1::ConvertOptions());
+    LiveStream live(server.channel, doctags_options());
     live.upload(pages, /*last=*/true);
     const bool parked = wait_until([&] { return fake->holding.load() > 0; });
     // Two fit; then give an unbounded reader room to run ahead.
@@ -1378,11 +1390,11 @@ void verify_process_backpressure(FakeVlm* fake) {
     TestServer server(config);
     fake->hold_released = false;
 
-    LiveStream a(server.channel, vlmv1::ConvertOptions());
+    LiveStream a(server.channel, doctags_options());
     a.upload(first, /*last=*/true);
     const bool parked = wait_until([&] { return fake->holding.load() > 0; });
     wait_until([&] { return a.started_count() >= 2; });
-    LiveStream b(server.channel, vlmv1::ConvertOptions());
+    LiveStream b(server.channel, doctags_options());
     b.upload(second, /*last=*/true);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     const size_t a_started = a.started_count();
@@ -1411,7 +1423,7 @@ void verify_process_inflight_cap(FakeVlm* fake) {
     TestServer server(config);
     fake->max_inflight = 0;
 
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_concurrency(2);
     LiveStream a(server.channel, options);
     LiveStream b(server.channel, options);
@@ -1450,7 +1462,7 @@ void verify_inflight_slot_covers_mapping(FakeVlm* fake) {
     pictures.set_png(gray_png(1500, 1500) + "PICTURES");
     pictures.set_width(1500);
     pictures.set_height(1500);
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_concurrency(2);
     Collected out = convert(server.channel, options, {pictures, page(2, "PAGE-2"),
                                                       page(3, "PAGE-3")});
@@ -1559,7 +1571,7 @@ void verify_page_crop_byte_cap(FakeVlm* fake) {
     image.set_png(gray + "PICTURES");
     image.set_width(4);
     image.set_height(3);
-    Collected out = convert(server.channel, vlmv1::ConvertOptions(), {image});
+    Collected out = convert(server.channel, doctags_options(), {image});
     require(out.status.ok() && out.documents.size() == 1,
             "the page converts: " + out.status.error_message());
     const vlmv1::PageDocument& document = out.documents[0];

@@ -241,7 +241,7 @@ enum NemotronParseTripleRegions {
 
 // Vision-language model presets, mirroring Docling's VlmModelType.
 enum VlmPreset {
-  // Defaults to VLM_PRESET_GRANITE_DOCLING.
+  // Defaults to VLM_PRESET_GRANITE_DOCLING_V2_500M.
   VLM_PRESET_UNSPECIFIED = 0;
   // HuggingFaceTB SmolDocling; DocTags output.
   VLM_PRESET_SMOLDOCLING = 1;

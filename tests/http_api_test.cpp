@@ -163,6 +163,12 @@ nlohmann::json proto_json(const google::protobuf::Message& message) {
 }
 
 // The request body, built as the message it is and printed by protobuf.
+vlmv1::ConvertOptions doctags_options() {
+    vlmv1::ConvertOptions options;
+    options.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING);
+    return options;
+}
+
 nlohmann::json convert_body(const vlmv1::ConvertOptions& options,
                             const std::vector<vlmv1::PageImage>& pages) {
     vlmv1::ConvertHttpRequest body;
@@ -212,7 +218,7 @@ void verify_healthz_follows_the_endpoint(FakeVlm* fake) {
 }
 
 void verify_sync_happy_path(httplib::Client& client) {
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_concurrency(2);
     auto result = client.Post("/v1/convert", convert_body(options, {page(1, "PAGE1"), page(2, "PAGE2")}).dump(),
                               "application/json");
@@ -367,7 +373,7 @@ bool wait_for(Ndjson& sink, const std::string& needle) {
 }
 
 void verify_stream_flushes_per_event(httplib::Client& client, FakeVlm& fake) {
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_concurrency(2);
     Ndjson sink;
     std::jthread worker =
@@ -460,7 +466,7 @@ void verify_envelope_shapes(httplib::Client& client) {
 // as one ConvertHttpResponse whose events are the stream's own, and each
 // /v1/convert/stream line as one ConvertPagesResponse.
 void verify_bodies_are_messages(httplib::Client& client) {
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     auto result = client.Post("/v1/convert",
                               convert_body(options, {page(1, "PAGE1"), page(2, "RAWTEXT2")}).dump(),
                               "application/json");
@@ -551,7 +557,7 @@ void verify_unprintable_event_is_internal(FakeVlm& fake) {
             }
             return google::protobuf::util::MessageToJsonString(message, json).ok();
         });
-    const nlohmann::json request = convert_body(vlmv1::ConvertOptions(), {page(1, "PAGE1")});
+    const nlohmann::json request = convert_body(doctags_options(), {page(1, "PAGE1")});
 
     auto result = server.client.Post("/v1/convert", request.dump(), "application/json");
     require(result && result->status == 500, "an unprintable body is 500, got " +
@@ -602,7 +608,7 @@ void verify_disconnect_stops_pipeline(FakeVlm& fake, const std::string& route) {
     const long calls_before = fake.calls.load();
     const long disconnects_before = fake.held_disconnects.load();
 
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_concurrency(1);
     const std::string body =
         convert_body(options, {page(1, "HOLD1"), page(2, "PAGE2"), page(3, "PAGE3")}).dump();
@@ -629,7 +635,7 @@ void verify_token(FakeVlm& fake) {
     config.endpoint = fake.endpoint();
     config.http_token = vlm::Secret("t0ken-6d1e");
     HttpTestServer server(std::move(config));
-    const std::string body = convert_body(vlmv1::ConvertOptions(), {page(1, "PAGE1")}).dump();
+    const std::string body = convert_body(doctags_options(), {page(1, "PAGE1")}).dump();
 
     auto result = server.client.Post("/v1/convert", body, "application/json");
     require(result && result->status == 401, "no token is 401");
@@ -657,7 +663,7 @@ void verify_token(FakeVlm& fake) {
 }
 
 void verify_abort_on_error_sync(httplib::Client& client) {
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_abort_on_error(true);
     options.set_concurrency(2);
     auto result = client.Post("/v1/convert",
@@ -678,7 +684,7 @@ void verify_abort_on_error_sync(httplib::Client& client) {
 }
 
 void verify_abort_on_error_stream(httplib::Client& client) {
-    vlmv1::ConvertOptions options;
+    vlmv1::ConvertOptions options = doctags_options();
     options.set_abort_on_error(true);
     options.set_concurrency(2);
     Ndjson sink;

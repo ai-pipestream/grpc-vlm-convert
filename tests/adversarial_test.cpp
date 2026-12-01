@@ -1086,6 +1086,14 @@ void verify_presets_adversarial() {
     int max_tokens = 0;
     vlmv1::ConvertOptions options;
 
+    // Default (VLM_PRESET_UNSPECIFIED) resolves to Granite Docling v2 500m.
+    require(vlm::resolve_request(options, &model, &prompt, &format, &stop, &max_tokens),
+            "default preset resolves");
+    require(model == "ibm-granite/granite-docling-v2-500m" && prompt == "<doclang>" &&
+                format == vlmv1::RESPONSE_FORMAT_DOCLANG && max_tokens == 8192 &&
+                stop.size() == 2 && stop[0] == "</doclang>" && stop[1] == "<|end_of_text|>",
+            "default preset is Granite Docling v2 500m");
+
     // RAW with no preset_raw resolves to nothing.
     options.set_preset(vlmv1::VLM_PRESET_RAW);
     require(!vlm::resolve_request(options, &model, &prompt, &format, &stop, &max_tokens),
@@ -1265,7 +1273,12 @@ void verify_service_adversarial(FakeVlm* fake) {
             "unknown preset is INVALID_ARGUMENT");
 
     // Concurrency 1 with several pages: every page still converts.
-    options = vlmv1::ConvertOptions();
+    auto doctags_options = [] {
+        vlmv1::ConvertOptions o;
+        o.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING);
+        return o;
+    };
+    options = doctags_options();
     options.set_concurrency(1);
     out = convert(server.channel, options,
                   {page(1, "P1"), page(2, "P2"), page(3, "P3"), page(4, "P4"), page(5, "P5")});
@@ -1297,7 +1310,7 @@ void verify_service_adversarial(FakeVlm* fake) {
     vlm::Config capped = config;
     capped.max_pages = 2;
     TestServer server2(capped);
-    options = vlmv1::ConvertOptions();
+    options = doctags_options();
     out = convert(server2.channel, options, {page(1, "P1"), page(2, "P2")});
     require(out.status.ok() && out.complete.pages_started() == 2, "exactly max_pages converts");
     out = convert(server2.channel, options, {page(1, "P1"), page(2, "P2"), page(3, "P3")});
