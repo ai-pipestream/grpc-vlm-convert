@@ -179,7 +179,8 @@ std::string docling_response_format_name(vlmv1::ResponseFormat format) {
 bool response_format_served(vlmv1::ResponseFormat format) {
     return vlmv1::ResponseFormat_IsValid(format) &&
            format != vlmv1::RESPONSE_FORMAT_UNSPECIFIED &&
-           format != vlmv1::RESPONSE_FORMAT_MINERU2;
+           format != vlmv1::RESPONSE_FORMAT_MINERU2 &&
+           format != vlmv1::RESPONSE_FORMAT_SURYA_HTML;
 }
 
 bool resolve_doclang_prompt(const vlmv1::DocLangOptions& doclang, vlmv1::ResponseFormat format,

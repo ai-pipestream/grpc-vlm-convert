@@ -319,6 +319,10 @@ enum ResponseFormat {
   // recognition. Not served: a request naming it fails UNIMPLEMENTED
   // before a page is read, and GetServiceInfo does not advertise it.
   RESPONSE_FORMAT_MINERU2 = 13;
+  // docling "surya_html" (schema 1.11 / slim 2.150, #5141). Not yet
+  // mapped into Document items: a request naming it fails UNIMPLEMENTED
+  // before a page is read, and GetServiceInfo does not advertise it.
+  RESPONSE_FORMAT_SURYA_HTML = 14;
 }
 
 // One rendered page, PNG-encoded, as the coordinator's CV path already
