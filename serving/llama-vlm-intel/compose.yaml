@@ -2,16 +2,21 @@
 # host (krick-1's B70). This replaces the hand-run `vlm-server` container:
 #
 #   docker compose -f serving/llama-vlm-intel/compose.yaml up -d
-#   sh serving/llama-vlm-intel/check-gpu.sh          # must pass before use
+#   sh serving/llama-vlm-intel/check-gpu.sh          # the same checks, by hand
 #
 # What is pinned, and why:
 #   - the image by digest, so a re-pull cannot change the runtime under us;
 #   - --device SYCL0, so llama.cpp cannot choose CPU when SYCL finds no GPU
 #     (an unknown device name is a startup error);
-#   - -ngl 99 offloads every layer; check-gpu.sh reads the load log and
-#     fails unless all layers and the vision projector are on SYCL0;
-#   - -lv 3 keeps the info lines (offload count, buffer sizes) that the
-#     check reads; the image's default verbosity hides them.
+#   - -ngl 99 offloads every layer;
+#   - gpu-gate.sh is the entrypoint: on every boot, restarts included, it
+#     keeps the server only when the load log shows all layers, the weights
+#     and the vision projector on SYCL0 and an image request answers;
+#     otherwise it stops the server and the container exits. The
+#     healthcheck needs the gate's marker, not just an HTTP answer;
+#   - -lv 4 keeps the info lines the gate reads (offload count, buffer
+#     sizes, the projector's backend); this build prints none of them at
+#     -lv 3, so a check at -lv 3 could never pass.
 #
 # The port is published on 127.0.0.1 only. To serve other hosts set
 # VLM_PUBLISH_ADDRESS (0.0.0.0 or one interface's address), and put a key
@@ -20,6 +25,7 @@ services:
   vlm-server:
     image: ghcr.io/ggml-org/llama.cpp@sha256:9555920f49faed298614a85fbcc1027bb6762837d5beb8e4c198725e95ebb471
     container_name: vlm-server
+    entrypoint: ["/bin/sh", "/gate/gpu-gate.sh"]
     command:
       - -hf
       - ggml-org/Qwen2.5-VL-7B-Instruct-GGUF:Q4_K_M
@@ -34,13 +40,15 @@ services:
       - -c
       - "8192"
       - -lv
-      - "3"
+      - "4"
     ports: ["${VLM_PUBLISH_ADDRESS:-127.0.0.1}:8085:8080"]
     devices: ["/dev/dri:/dev/dri"]
     volumes:
       - ${VLM_MODELS_DIR:-${HOME}/llama-models}:/root/.cache/llama.cpp
+      - ./gpu-gate.sh:/gate/gpu-gate.sh:ro
+      - ./placement-checks.sh:/gate/placement-checks.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
+      test: ["CMD-SHELL", "test -f /tmp/gpu-placement-ok && curl -sf http://localhost:8080/health || exit 1"]
       interval: 30s
       timeout: 5s
       start_period: 300s
