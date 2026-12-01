@@ -13,9 +13,20 @@ sh serving/llama-vlm-intel/check-gpu.sh      # exit 0 only when fully on SYCL0
 ```
 
 `compose.yaml` pins the image digest (the build krick-1 runs today),
-`--device SYCL0` and `-lv 3`. `check-gpu.sh` fails unless the latest boot
-offloaded every layer, put the weights in a SYCL0 buffer and ran the vision
-projector on SYCL0, and the server answers a short completion.
+`--device SYCL0` and `-lv 4` (this build prints the offload, buffer and
+projector lines only from verbosity 4; at `-lv 3` the check could never
+pass).
+
+The container's entrypoint is `gpu-gate.sh`. On every boot, restarts
+included, it starts llama-server and keeps it serving only when the load log
+shows every layer offloaded, the weights in a SYCL0 buffer and the vision
+projector on SYCL0, and an image request answers; otherwise it stops the
+server and the container exits, so a boot that came up on the CPU never
+serves. The healthcheck requires the gate's marker as well as `/health`.
+`check-gpu.sh` runs the same checks (`placement-checks.sh`) from the host,
+adds a text completion, and requires the gate to have passed.
+`sh serving/llama-vlm-intel/test-gpu-gate.sh` checks the gate's rules on
+recorded load logs, without a GPU.
 
 Not yet done: an API key (llama-server reads `LLAMA_API_KEY`; the clients
 need to send it first), and a VRAM budget for the B70, which this server
