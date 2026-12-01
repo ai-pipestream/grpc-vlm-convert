@@ -585,12 +585,23 @@ void verify_response_format_raw(const std::shared_ptr<grpc::Channel>& channel, F
     out = convert(channel, mineru_raw, {page(1, "PAGE1")});
     require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
             "mineru2 by its raw name is UNIMPLEMENTED");
+
+    vlmv1::ConvertOptions surya_html;
+    surya_html.set_response_format(vlmv1::RESPONSE_FORMAT_SURYA_HTML);
+    out = convert(channel, surya_html, {page(1, "PAGE1")});
+    require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
+            "SURYA_HTML is UNIMPLEMENTED");
+    vlmv1::ConvertOptions surya_raw;
+    surya_raw.set_response_format_raw("surya_html");
+    out = convert(channel, surya_raw, {page(1, "PAGE1")});
+    require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
+            "surya_html by its raw name is UNIMPLEMENTED");
     require(fake->calls.load() == calls_before, "rejected streams never call the model");
 
     for (const char* name : {"doctags", "markdown", "html", "otsl", "plaintext", "doclang",
                              "deepseekocr_markdown", "unlimited_ocr_markdown", "chandra_html",
                              "dots_json", "nemotron_parse_v2", "nemotron_parse_v3_5",
-                             "mineru2"}) {
+                             "mineru2", "surya_html"}) {
         const auto format = vlm::response_format_from_docling(name);
         require(format.has_value() && vlm::docling_response_format_name(*format) == name,
                 std::string("docling name round-trips: ") + name);

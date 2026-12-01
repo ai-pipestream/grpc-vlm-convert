@@ -247,10 +247,13 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     // this service makes one call per page, so it fails before a page is
     // read rather than mapping half a protocol.
     if (!response_format_served(format)) {
+        const std::string detail =
+            format == vlmv1::RESPONSE_FORMAT_MINERU2
+                ? " (MinerU2's two-pass protocol is not implemented)"
+                : "";
         return client_error(grpc::StatusCode::UNIMPLEMENTED,
                             "response_format " + vlmv1::ResponseFormat_Name(format) +
-                                " is not served by this server (MinerU2's two-pass protocol "
-                                "is not implemented)");
+                                " is not served by this server" + detail);
     }
     if (options.top_logprobs() > kMaxTopLogprobs) {
         return client_error(grpc::StatusCode::INVALID_ARGUMENT,

@@ -551,6 +551,13 @@ void verify_mineru2_unsupported() {
                                         &doc, &error),
             "mineru2: not mapped");
     require(error.find("MinerU2") != std::string::npos, "mineru2: typed message, got: " + error);
+
+    error.clear();
+    require(!vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_SURYA_HTML, "anything",
+                                        page_context(), &doc, &error),
+            "surya_html: not mapped");
+    require(error.find("surya_html") != std::string::npos,
+            "surya_html: typed message, got: " + error);
 }
 
 }  // namespace
