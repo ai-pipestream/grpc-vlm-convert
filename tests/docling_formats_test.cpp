@@ -542,6 +542,29 @@ void verify_doclang() {
                                         page_context(), &none, &error) &&
                 error == "No <doclang> XML fragment found in VLM response.",
             "doclang: missing fragment fails with docling's message, got: " + error);
+
+    // docling-core#1092: an empty heading holding only locations keeps the
+    // title or section_header item and its provenance instead of being dropped.
+    const std::string empty_headings =
+        "<doclang><default_resolution width=\"512\" height=\"512\"/>"
+        "<heading level=\"1\"><location value=\"0\"/><location value=\"0\"/>"
+        "<location value=\"256\"/><location value=\"51\"/></heading>"
+        "<heading level=\"2\"><location value=\"10\"/><location value=\"60\"/>"
+        "<location value=\"200\"/><location value=\"90\"/>   </heading>"
+        "</doclang>";
+    const docv1::Document empty_doc = map_or_fail(vlmv1::RESPONSE_FORMAT_DOCLANG, empty_headings);
+    require(empty_doc.texts_size() == 2,
+            "doclang: empty headings are preserved (" + std::to_string(empty_doc.texts_size()) +
+                ")");
+    require(empty_doc.texts(0).has_title() && base(empty_doc.texts(0)).text().empty() &&
+                base(empty_doc.texts(0)).prov_size() == 1 &&
+                near(base(empty_doc.texts(0)).prov(0).bbox().r(), 500),
+            "doclang: empty level-1 heading keeps title and box");
+    require(empty_doc.texts(1).has_section_header() &&
+                empty_doc.texts(1).section_header().level() == 1 &&
+                base(empty_doc.texts(1)).text().empty() &&
+                base(empty_doc.texts(1)).prov_size() == 1,
+            "doclang: whitespace-only level-2 heading keeps section_header and box");
 }
 
 void verify_mineru2_unsupported() {

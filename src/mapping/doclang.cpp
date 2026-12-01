@@ -481,7 +481,7 @@ class DocLangBuilder {
     void heading(const MarkupNode& el, Ref parent) {
         const int level = parse_int(el.attr("level", "1")).value_or(1);
         const std::string text = trim(get_text(el));
-        if (text.empty()) {
+        if (text.empty() && !empty_block(el)) {
             return;
         }
         const Box box = head_box(el);
