@@ -50,6 +50,9 @@ bool map_response(vlmv1::ResponseFormat format, const std::string& text,
         case vlmv1::RESPONSE_FORMAT_SURYA_HTML:
             *error = "surya_html responses are not supported";
             return false;
+        case vlmv1::RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN:
+            *error = "lightonocr_markdown responses are not supported";
+            return false;
         default:
             *error = "unresolved response format";
             return false;

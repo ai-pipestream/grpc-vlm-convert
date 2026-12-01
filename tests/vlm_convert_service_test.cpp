@@ -596,12 +596,23 @@ void verify_response_format_raw(const std::shared_ptr<grpc::Channel>& channel, F
     out = convert(channel, surya_raw, {page(1, "PAGE1")});
     require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
             "surya_html by its raw name is UNIMPLEMENTED");
+
+    vlmv1::ConvertOptions lighton;
+    lighton.set_response_format(vlmv1::RESPONSE_FORMAT_LIGHTONOCR_MARKDOWN);
+    out = convert(channel, lighton, {page(1, "PAGE1")});
+    require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
+            "LIGHTONOCR_MARKDOWN is UNIMPLEMENTED");
+    vlmv1::ConvertOptions lighton_raw;
+    lighton_raw.set_response_format_raw("lightonocr_markdown");
+    out = convert(channel, lighton_raw, {page(1, "PAGE1")});
+    require(out.status.error_code() == grpc::StatusCode::UNIMPLEMENTED,
+            "lightonocr_markdown by its raw name is UNIMPLEMENTED");
     require(fake->calls.load() == calls_before, "rejected streams never call the model");
 
     for (const char* name : {"doctags", "markdown", "html", "otsl", "plaintext", "doclang",
                              "deepseekocr_markdown", "unlimited_ocr_markdown", "chandra_html",
                              "dots_json", "nemotron_parse_v2", "nemotron_parse_v3_5",
-                             "mineru2", "surya_html"}) {
+                             "mineru2", "surya_html", "lightonocr_markdown"}) {
         const auto format = vlm::response_format_from_docling(name);
         require(format.has_value() && vlm::docling_response_format_name(*format) == name,
                 std::string("docling name round-trips: ") + name);
