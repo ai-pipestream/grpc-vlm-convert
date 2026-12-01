@@ -4,7 +4,10 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY server.py .
-ENV NORTH_DEVICE=auto HF_HOME=/hf
+# The device is named, not auto: an image started without --gpus all (or
+# with a broken NVIDIA runtime) stops at startup instead of serving from the
+# CPU.
+ENV NORTH_DEVICE=cuda HF_HOME=/hf
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=600s CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/health').status==200 else 1)"
 # 0.0.0.0 inside the container is what docker port publishing reaches;

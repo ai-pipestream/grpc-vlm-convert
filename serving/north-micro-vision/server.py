@@ -13,8 +13,14 @@ fetched (NORTH_ALLOW_REMOTE_IMAGES=1 turns that on), bodies need a
 Content-Length under NORTH_MAX_BODY_BYTES, images are capped in bytes and
 pixels, and NORTH_API_KEY, when set, is required as a bearer key on /v1/.
 
-The device is chosen at startup: NORTH_DEVICE=auto picks CUDA, then Intel
-XPU, then CPU. bfloat16 wherever the device supports it.
+The device is chosen at startup. NORTH_DEVICE=auto (also the value when
+it is unset) takes CUDA, then an Intel XPU, and stops the server when
+neither is present: a GPU image started without its GPU must not quietly
+serve from the CPU. The CPU runs the model only when NORTH_DEVICE=cpu names
+it. After loading, the device is read back from the weights; a weight that
+is not on the requested device stops startup, and /health and the chat
+route answer 503 if that is ever not so. bfloat16 wherever the device
+supports it.
 """
 
 from __future__ import annotations
@@ -26,11 +32,12 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
 import warnings
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from fastapi import FastAPI, HTTPException
@@ -74,20 +81,68 @@ log = logging.getLogger("north-vision")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 
+DEVICE_VALUES = re.compile(r"auto|cpu|(?:cuda|xpu)(?::\d+)?")
+
+
 def pick_device() -> torch.device:
-    wanted = os.environ.get("NORTH_DEVICE", "auto")
+    """The device NORTH_DEVICE names; see the module docstring for auto."""
+    wanted = os.environ.get("NORTH_DEVICE", "").strip() or "auto"
+    if not DEVICE_VALUES.fullmatch(wanted):
+        raise SystemExit(f"NORTH_DEVICE must be auto, cuda[:n], xpu[:n] or cpu, not {wanted!r}")
+    cuda = torch.cuda.is_available()
+    xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
     if wanted == "auto":
-        if torch.cuda.is_available():
+        if cuda:
             return torch.device("cuda")
-        if hasattr(torch, "xpu") and torch.xpu.is_available():
+        if xpu:
             return torch.device("xpu")
-        return torch.device("cpu")
+        raise SystemExit(
+            "NORTH_DEVICE=auto found no CUDA or Intel XPU device; set NORTH_DEVICE=cpu "
+            "to serve from the CPU on purpose"
+        )
     device = torch.device(wanted)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise SystemExit("NORTH_DEVICE=cuda but CUDA is not available")
-    if device.type == "xpu" and not (hasattr(torch, "xpu") and torch.xpu.is_available()):
-        raise SystemExit("NORTH_DEVICE=xpu but no Intel XPU is available")
+    if device.type == "cuda" and not cuda:
+        raise SystemExit(f"NORTH_DEVICE={wanted} but CUDA is not available")
+    if device.type == "xpu" and not xpu:
+        raise SystemExit(f"NORTH_DEVICE={wanted} but no Intel XPU is available")
     return device
+
+
+class Placement(NamedTuple):
+    """Where the weights are, read from the model itself."""
+
+    off_device: int  # weight tensors not on the requested device
+    total: int  # weight tensors
+    device: Any  # the first weight's device, or None without weights
+
+
+def weight_placement(model: Any, requested: Any) -> Placement:
+    """Counts the weights that are not on `requested` (any index when it names none)."""
+    off_device = total = 0
+    first = None
+    for weight in model.parameters():
+        device = weight.device
+        total += 1
+        if first is None:
+            first = device
+        if device.type != requested.type or (
+            requested.index is not None and device.index != requested.index
+        ):
+            off_device += 1
+    return Placement(off_device, total, first)
+
+
+def require_placement(model: Any, requested: Any) -> Any:
+    """The device the weights are on; stops the server unless all are on `requested`."""
+    placement = weight_placement(model, requested)
+    if placement.total == 0:
+        raise SystemExit(f"{MODEL_ID} loaded no weights to place on {requested}")
+    if placement.off_device:
+        raise SystemExit(
+            f"{placement.off_device} of {placement.total} weight tensors of {MODEL_ID} "
+            f"are not on {requested} after loading"
+        )
+    return placement.device
 
 
 class Engine:
@@ -104,17 +159,19 @@ class Engine:
             MODEL_ID, revision=MODEL_REVISION, dtype=self.dtype,
         )
         self.model.to(self.device).eval()
+        # The device the weights report, not the one that was asked for.
+        self.placed = require_placement(self.model, self.device)
         self.lock = threading.Lock()
         log.info(
-            "loaded %s on %s (%s) in %.1fs", MODEL_ID, self.device, self.dtype,
-            time.monotonic() - started,
+            "loaded %s on %s (%s, requested %s) in %.1fs", MODEL_ID, self.placed, self.dtype,
+            self.device, time.monotonic() - started,
         )
 
     def device_name(self) -> str:
-        if self.device.type == "cuda":
-            return torch.cuda.get_device_name(0)
-        if self.device.type == "xpu":
-            return torch.xpu.get_device_name(0)
+        if self.placed.type == "cuda":
+            return torch.cuda.get_device_name(self.placed)
+        if self.placed.type == "xpu":
+            return torch.xpu.get_device_name(self.placed)
         return "cpu"
 
     @torch.inference_mode()
@@ -312,16 +369,40 @@ def root() -> dict[str, Any]:
         "service": "north-micro-vision",
         "model": MODEL_ID,
         "status": "ok" if engine is not None else "loading",
-        "device": str(engine.device) if engine is not None else None,
+        "device": str(weight_placement(engine.model, engine.device).device)
+        if engine is not None else None,
         "endpoints": ["/health", "/v1/models", "/v1/chat/completions"],
     }
 
 
 @app.get("/health")
-def health() -> dict[str, Any]:
+def health() -> Any:
     if engine is None:
         return JSONResponse({"status": "loading"}, status_code=503)
-    return {"status": "ok", "model": MODEL_ID, "device": str(engine.device), "device_name": engine.device_name()}
+    placement = weight_placement(engine.model, engine.device)
+    if placement.total == 0 or placement.off_device:
+        return JSONResponse({
+            "status": "off_device", "model": MODEL_ID, "requested": str(engine.device),
+            "device": str(placement.device), "off_device_weights": placement.off_device,
+            "weights": placement.total,
+        }, status_code=503)
+    return {
+        "status": "ok", "model": MODEL_ID, "requested": str(engine.device),
+        "device": str(placement.device), "device_name": engine.device_name(),
+    }
+
+
+def require_engine() -> Engine:
+    """The loaded engine with every weight on its device; 503 otherwise."""
+    if engine is None:
+        raise HTTPException(503, "model is still loading")
+    placement = weight_placement(engine.model, engine.device)
+    if placement.total == 0 or placement.off_device:
+        raise HTTPException(
+            503, f"{placement.off_device} of {placement.total} weight tensors are not on "
+            f"{engine.device}",
+        )
+    return engine
 
 
 @app.get("/v1/models")
@@ -331,8 +412,7 @@ def models() -> dict[str, Any]:
 
 @app.post("/v1/chat/completions")
 def chat(request: ChatRequest) -> dict[str, Any]:
-    if engine is None:
-        raise HTTPException(503, "model is still loading")
+    loaded = require_engine()
     if request.stream:
         raise HTTPException(400, "streaming is not supported")
     if request.model and request.model != MODEL_ID:
@@ -340,7 +420,7 @@ def chat(request: ChatRequest) -> dict[str, Any]:
     stop = [request.stop] if isinstance(request.stop, str) else list(request.stop or [])
     max_new = min(request.max_tokens or 4096, MAX_NEW_TOKENS_CAP)
     started = time.monotonic()
-    text, prompt_tokens, completion_tokens, finish = engine.generate(
+    text, prompt_tokens, completion_tokens, finish = loaded.generate(
         to_chat(request.messages), max_new, request.temperature, request.top_p,
         request.top_k, request.repetition_penalty, stop,
     )

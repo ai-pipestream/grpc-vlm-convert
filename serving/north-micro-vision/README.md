@@ -29,7 +29,12 @@ grpc-vlm-convert). Images come as base64 data URIs; http(s) image URLs
 are not fetched unless `NORTH_ALLOW_REMOTE_IMAGES=1`, since fetching
 lets any caller make the server request any URL it can reach.
 
-Environment: `NORTH_DEVICE` (`auto` | `cuda` | `xpu` | `cpu`),
+Environment: `NORTH_DEVICE` (`cuda[:n]` | `xpu[:n]` | `cpu` | `auto`; each
+image names its own device; `auto`, also the value when unset, takes CUDA,
+then an Intel XPU, and refuses to start when neither is present, so the CPU
+serves only when named; after loading, a weight that is not on the device
+stops startup, and `/health` answers 503 with `status: off_device` if that
+is ever not so),
 `NORTH_MODEL_ID` (default the model above), `NORTH_MODEL_REVISION` (a
 commit hash pins the weights; unset follows `main`),
 `NORTH_MAX_NEW_TOKENS` (cap, 8192), `NORTH_API_KEY` (bearer key required
