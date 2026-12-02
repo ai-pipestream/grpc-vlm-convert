@@ -1078,6 +1078,81 @@ std::optional<DocLangFragment> doclang_fragment(const std::string& text) {
     return open_ended;
 }
 
+// The model sometimes writes a right-to-left run inside a CDATA section:
+// "<![CDATA[<rtl>words</rtl>]]>". CDATA is character data, so the run's
+// tags would become part of the text. A section whose <rtl> tags pair up
+// (open, close, open, close, never nested) is rewritten with the tags
+// outside and the words still literal; any other section is left as it is,
+// a lone or unbalanced "<rtl>" included, because that is text someone
+// wrote.
+std::string lift_rtl_out_of_cdata(const std::string& xml) {
+    constexpr std::string_view kOpen = "<![CDATA[";
+    constexpr std::string_view kClose = "]]>";
+    constexpr std::string_view kRtl = "<rtl>";
+    constexpr std::string_view kRtlEnd = "</rtl>";
+    if (xml.find(kOpen) == std::string::npos || xml.find(kRtl) == std::string::npos) {
+        return xml;
+    }
+    const auto section = [&](std::string_view data) {
+        return data.empty() ? std::string()
+                            : std::string(kOpen) + std::string(data) + std::string(kClose);
+    };
+    std::string out;
+    out.reserve(xml.size());
+    size_t at = 0;
+    for (;;) {
+        const size_t open = xml.find(kOpen, at);
+        if (open == std::string::npos) {
+            break;
+        }
+        const size_t close = xml.find(kClose, open + kOpen.size());
+        if (close == std::string::npos) {
+            break;
+        }
+        const std::string_view data =
+            std::string_view(xml).substr(open + kOpen.size(), close - open - kOpen.size());
+        // Walk the data as alternating outside / inside runs.
+        std::string rewritten;
+        bool paired = false;
+        bool balanced = true;
+        size_t pos = 0;
+        while (balanced) {
+            const size_t start = data.find(kRtl, pos);
+            if (data.substr(pos, start == std::string_view::npos ? start : start - pos)
+                    .find(kRtlEnd) != std::string_view::npos) {
+                balanced = false;  // a closing tag with nothing open
+                break;
+            }
+            if (start == std::string_view::npos) {
+                rewritten += section(data.substr(pos));
+                break;
+            }
+            const size_t end = data.find(kRtlEnd, start + kRtl.size());
+            const std::string_view inside =
+                end == std::string_view::npos
+                    ? std::string_view()
+                    : data.substr(start + kRtl.size(), end - start - kRtl.size());
+            if (end == std::string_view::npos || inside.find(kRtl) != std::string_view::npos) {
+                balanced = false;  // never closed, or nested
+                break;
+            }
+            rewritten += section(data.substr(pos, start - pos));
+            rewritten += std::string(kRtl) + section(inside) + std::string(kRtlEnd);
+            paired = true;
+            pos = end + kRtlEnd.size();
+        }
+        out.append(xml, at, open - at);
+        if (balanced && paired) {
+            out += rewritten;
+        } else {
+            out.append(xml, open, close + kClose.size() - open);
+        }
+        at = close + kClose.size();
+    }
+    out.append(xml, at, std::string::npos);
+    return out;
+}
+
 // The top-level element an open-ended answer broke off inside: the last
 // thing under the root, when it is an element whose closing tag never
 // came. nullptr when the answer ended between elements (only the root's
@@ -1105,7 +1180,8 @@ bool map_doclang(const std::string& text, const PageContext& page, docv1::Docume
         *error = "No <doclang> XML fragment found in VLM response.";
         return false;
     }
-    const std::unique_ptr<MarkupNode> parsed = parse_markup(fragment->xml, MarkupMode::kXml);
+    const std::unique_ptr<MarkupNode> parsed =
+        parse_markup(lift_rtl_out_of_cdata(fragment->xml), MarkupMode::kXml);
     const MarkupNode* root = find_element(*parsed, "doclang");
     if (root == nullptr) {
         *error = "No <doclang> XML fragment found in VLM response.";

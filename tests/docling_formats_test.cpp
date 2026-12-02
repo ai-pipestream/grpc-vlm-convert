@@ -771,6 +771,42 @@ void verify_doclang_rtl_text_is_kept() {
             "doclang: the <rtl> tag itself never reaches the text");
 }
 
+// The model sometimes writes a whole <rtl> element inside a CDATA section,
+// where it is character data: the caption read "<rtl>words</rtl>". Such a
+// run is the right-to-left run it spells; any other CDATA stays literal.
+void verify_doclang_rtl_inside_cdata() {
+    const docv1::Document doc = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><table><location value=\"63\"/><location value=\"181\"/>"
+        "<location value=\"449\"/><location value=\"298\"/><caption>"
+        "<location value=\"130\"/><location value=\"168\"/><location value=\"382\"/>"
+        "<location value=\"176\"/><![CDATA[<rtl>\u0646\u0635 \u0642\u0635\u064a\u0631</rtl>]]>"
+        "</caption><ched/>aaa<ched/>bbb<nl/><fcel/>ccc<fcel/><![CDATA[aaa & bbb]]><nl/>"
+        "<fcel/><![CDATA[x <rtl> y]]><fcel/><![CDATA[a <b> c]]><nl/></table>"
+        "<text><![CDATA[lead <rtl>\u0648\u0633\u0637</rtl> & tail]]></text></doclang>",
+        page_context(1240, 1754));
+    require(doc.tables_size() == 1 && doc.tables(0).captions_size() == 1,
+            "doclang: the table keeps its caption");
+    const docv1::TextItemBase* caption = find_text(doc, "\u0646\u0635 \u0642\u0635\u064a\u0631");
+    require(caption != nullptr && caption->text() == "\u0646\u0635 \u0642\u0635\u064a\u0631",
+            "doclang: an <rtl> element inside CDATA is its words, got \"" +
+                (caption != nullptr ? caption->text() : std::string("nothing")) + "\"");
+    const docv1::TableData& data = doc.tables(0).data();
+    require(cell_at(data, 1, 1) != nullptr && cell_at(data, 1, 1)->text() == "aaa & bbb",
+            "doclang: CDATA with an ampersand stays literal");
+    require(cell_at(data, 2, 0) != nullptr && cell_at(data, 2, 0)->text() == "x <rtl> y" &&
+                cell_at(data, 2, 1) != nullptr && cell_at(data, 2, 1)->text() == "a <b> c",
+            "doclang: CDATA that is not a whole <rtl> run stays literal");
+    for (const char* words : {"lead", "\u0648\u0633\u0637", "& tail"}) {
+        require(find_text(doc, words) != nullptr,
+                std::string("doclang: a CDATA run around <rtl> keeps \"") + words + "\"");
+    }
+    for (const auto& item : doc.texts()) {
+        require(base(item).text().find("rtl>") == std::string::npos,
+                "doclang: no <rtl> tag is left in \"" + base(item).text() + "\"");
+    }
+}
+
 // An answer cut off at max_tokens never writes </doclang>, and the page it
 // was cut on is a long one. Docling reads no fragment from it; this mapper
 // used to follow and return the page as raw text. What arrived is mapped:
@@ -987,6 +1023,7 @@ int main() {
         verify_doclang_inline_runs_keep_the_host_box();
         verify_doclang_table_without_cells_is_reported();
         verify_doclang_rtl_text_is_kept();
+        verify_doclang_rtl_inside_cdata();
         verify_doclang_answer_without_closing_tag();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
