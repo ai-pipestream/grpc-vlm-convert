@@ -304,8 +304,26 @@ class DocLangBuilder {
                 }
                 merge_format(node->tag, &merged);
                 inline_runs(children(*node), parent, &merged);
+            } else if (node->tag == "rtl") {
+                // A right-to-left run wraps its text as a formatting tag
+                // does and adds nothing the Document types: its words are
+                // runs of the element it sits in.
+                inline_runs(children(*node), parent, formatting);
             } else {
                 dispatch(*node, parent);
+            }
+        }
+    }
+
+    // `nodes` with every <rtl> wrapper replaced by what it wraps, so a list
+    // item written in a right-to-left script reads like any other.
+    static void unwrap_rtl(const std::vector<const MarkupNode*>& nodes,
+                           std::vector<const MarkupNode*>* out) {
+        for (const MarkupNode* node : nodes) {
+            if (!node->is_text() && node->tag == "rtl") {
+                unwrap_rtl(children(*node), out);
+            } else {
+                out->push_back(node);
             }
         }
     }
@@ -541,8 +559,10 @@ class DocLangBuilder {
         }
     }
 
-    void list_item(const std::vector<const MarkupNode*>& nodes, Ref group, bool ordered,
+    void list_item(const std::vector<const MarkupNode*>& wrapped, Ref group, bool ordered,
                    const std::string& marker) {
+        std::vector<const MarkupNode*> nodes;
+        unwrap_rtl(wrapped, &nodes);
         std::vector<const MarkupNode*> content;
         bool skipping = true;
         for (const MarkupNode* node : nodes) {
@@ -902,7 +922,8 @@ class DocLangBuilder {
         static const std::set<std::string> kTextLike = {
             "text",   "caption", "footnote",      "page_header", "page_footer",
             "code",   "formula", "ldiv",          "bold",        "italic",
-            "underline", "strikethrough", "subscript", "superscript", "content"};
+            "underline", "strikethrough", "subscript", "superscript", "content",
+            "rtl"};
         const std::string& name = el.tag;
         if (name == "track" || name == "page_break") {
             return;

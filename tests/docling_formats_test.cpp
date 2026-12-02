@@ -696,6 +696,81 @@ void verify_doclang_inline_runs_keep_the_host_box() {
             "doclang: an answer with no locations keeps the full-page box");
 }
 
+// <rtl> marks a right-to-left run (Arabic, Hebrew). It wraps text the way a
+// formatting tag does, and the text inside it is the page's content: a list
+// item whose words sit in <rtl>, or a run of it between other runs, used to
+// come out empty.
+void verify_doclang_rtl_text_is_kept() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const auto all_text = [](const docv1::Document& doc) {
+        std::string joined;
+        for (const auto& item : doc.texts()) {
+            joined += base(item).text() + "|";
+        }
+        return joined;
+    };
+
+    // List items: all of the item in <rtl>, <rtl> beside plain text, and
+    // formatting inside <rtl>.
+    const docv1::Document list = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><list><ldiv/><location value=\"10\"/><location value=\"30\"/>"
+        "<location value=\"100\"/><location value=\"40\"/><rtl>\u0643\u0644\u0645\u0629 "
+        "\u0623\u0648\u0644\u0649</rtl>"
+        "<ldiv/><rtl>\u0643\u0644\u0645\u0629 \u062b\u0627\u0646\u064a\u0629</rtl> 2024"
+        "<ldiv/><rtl>\u0628\u062f\u0627\u064a\u0629 <bold>\u0639\u0631\u064a\u0636</bold>"
+        "</rtl></list></doclang>",
+        page);
+    int items = 0;
+    for (const auto& item : list.texts()) {
+        items += item.has_list_item() ? 1 : 0;
+    }
+    require(items == 3, "doclang: three list items, got " + std::to_string(items));
+    for (const char* words :
+         {"\u0643\u0644\u0645\u0629 \u0623\u0648\u0644\u0649",
+          "\u0643\u0644\u0645\u0629 \u062b\u0627\u0646\u064a\u0629", "2024",
+          "\u0628\u062f\u0627\u064a\u0629", "\u0639\u0631\u064a\u0636"}) {
+        require(find_text(list, words) != nullptr,
+                std::string("doclang: list item text in <rtl> is kept: \"") + words +
+                    "\" missing from " + all_text(list));
+    }
+    const docv1::TextItemBase* first = find_text(list, "\u0623\u0648\u0644\u0649");
+    require(first != nullptr && first->prov_size() == 1 &&
+                near(first->prov(0).bbox().t(), 30 * 1754.0 / 512),
+            "doclang: an <rtl> list item keeps its box");
+    require(list.texts(0).has_list_item() &&
+                base(list.texts(0)).text() ==
+                    "\u0643\u0644\u0645\u0629 \u0623\u0648\u0644\u0649",
+            "doclang: an item that is one <rtl> run is a list item with that text, got \"" +
+                base(list.texts(0)).text() + "\"");
+    const docv1::TextItemBase* bold = find_text(list, "\u0639\u0631\u064a\u0636");
+    require(bold != nullptr && bold->formatting().bold(),
+            "doclang: formatting inside <rtl> is kept");
+
+    // A run of <rtl> between other runs of a text, a caption and a heading.
+    const docv1::Document mixed = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"10\"/><location value=\"10\"/>"
+        "<location value=\"100\"/><location value=\"20\"/>before "
+        "<rtl>\u0648\u0633\u0637</rtl> after</text>"
+        "<picture><location value=\"10\"/><location value=\"50\"/><location value=\"100\"/>"
+        "<location value=\"90\"/><caption>Fig 1 <rtl>\u0634\u0643\u0644</rtl> end"
+        "</caption></picture>"
+        "<rtl>\u0641\u0642\u0631\u0629 \u0645\u0633\u062a\u0642\u0644\u0629</rtl>"
+        "</doclang>",
+        page);
+    for (const char* words :
+         {"before", "\u0648\u0633\u0637", "after", "Fig 1", "\u0634\u0643\u0644", "end",
+          "\u0641\u0642\u0631\u0629 \u0645\u0633\u062a\u0642\u0644\u0629"}) {
+        require(find_text(mixed, words) != nullptr,
+                std::string("doclang: <rtl> run is kept: \"") + words + "\" missing from " +
+                    all_text(mixed));
+    }
+    require(all_text(mixed).find("rtl") == std::string::npos &&
+                all_text(list).find("rtl") == std::string::npos,
+            "doclang: the <rtl> tag itself never reaches the text");
+}
+
 // The 2B, asked for table, formula and layout together, returns a table's
 // region and caption and no cells. The TableItem stays; the page must say
 // its content is missing (#49); RTX 4080 through vLLM, 2026-12-01.
@@ -807,6 +882,7 @@ int main() {
         verify_doclang_located_captions_without_text();
         verify_doclang_inline_runs_keep_the_host_box();
         verify_doclang_table_without_cells_is_reported();
+        verify_doclang_rtl_text_is_kept();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
