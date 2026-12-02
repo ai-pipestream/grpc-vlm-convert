@@ -54,7 +54,7 @@ struct VlmCall {
     // Granite Docling v2 500M's processor takes it by; vLLM needs
     // --trust-request-mm-kwargs to pass it on). Unset leaves the key out,
     // so the endpoint decides.
-    std::optional<bool> fine_route;
+    std::optional<bool> fine_route{};
     // PNG-encoded page raster, viewed rather than copied: the caller keeps
     // the bytes alive for the call (the service's worker owns the one copy
     // of each page).
