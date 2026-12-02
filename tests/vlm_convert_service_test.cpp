@@ -73,7 +73,9 @@ std::string base64_decode(const std::string& encoded) {
 //   else    → canned DocTags naming the marker
 // How the answer stopped follows the marker too: CUTOFF → "length" (cut at
 // max_tokens), FILTERED → "content_filter", else "stop". NOMODEL leaves
-// the "model" field out of the reply.
+// the "model" field out of the reply. An endpoint that picks the vision
+// route reports it: ROUTEFINE and ROUTECOARSE answer with that route,
+// ROUTEJUNK with a route that is not a boolean.
 struct FakeVlm {
     httplib::Server server;
     std::thread thread;
@@ -242,6 +244,13 @@ struct FakeVlm {
                 reply["choices"][0]["stop_reason"] = 100257;
             } else if (png.contains("STOPNULL")) {
                 reply["choices"][0]["stop_reason"] = nullptr;
+            }
+            if (png.contains("ROUTEFINE")) {
+                reply["mm_processor_kwargs"] = {{"fine_route", true}};
+            } else if (png.contains("ROUTECOARSE")) {
+                reply["mm_processor_kwargs"] = {{"fine_route", false}};
+            } else if (png.contains("ROUTEJUNK")) {
+                reply["mm_processor_kwargs"] = {{"fine_route", "fine"}};
             }
             response.set_content(reply.dump(), "application/json");
         });
@@ -897,6 +906,174 @@ void verify_stop_reason_names_a_matched_stop(const std::shared_ptr<grpc::Channel
                     docv1::VlmStopReason_Name(expected));
         require(!generation.has_truncation(),
                 std::string(marker) + ": a stop string is a finished answer");
+    }
+}
+
+// Granite Docling v2 500M reads a page on one of two vision routes, and
+// behind vLLM the request has to name it: with no mm_processor_kwargs every
+// page takes the coarse route, dense pages included. The request sends the
+// route a caller asks for, leaves it out otherwise, and every page says
+// which route it was read on or warns that nobody said (#47).
+void verify_density_route(const std::shared_ptr<grpc::Channel>& channel, FakeVlm* fake) {
+    const auto count = [](const vlmv1::PageDocument& document, vlmv1::PageWarningCode code) {
+        int found = 0;
+        for (const vlmv1::PageWarning& warning : document.warnings()) {
+            found += warning.code() == code ? 1 : 0;
+        }
+        return found;
+    };
+    const auto with_route = [](vlmv1::ConvertOptions options, vlmv1::DocLangDensityRoute route) {
+        options.mutable_doclang()->set_density_route(route);
+        return options;
+    };
+    vlmv1::ConvertOptions preset_500m;
+    preset_500m.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+    vlmv1::ConvertOptions preset_2b;
+    preset_2b.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+    vlmv1::ConvertOptions raw_500m;
+    raw_500m.set_preset(vlmv1::VLM_PRESET_RAW);
+    raw_500m.set_preset_raw("ibm-granite/granite-docling-v2-500m");
+    vlmv1::ConvertOptions raw_2b;
+    raw_2b.set_preset(vlmv1::VLM_PRESET_RAW);
+    raw_2b.set_preset_raw("ibm-granite/granite-docling-v2-2b");
+    vlmv1::ConvertOptions raw_other;
+    raw_other.set_preset(vlmv1::VLM_PRESET_RAW);
+    raw_other.set_preset_raw("acme/doclang-two-route");
+    raw_other.set_response_format(vlmv1::RESPONSE_FORMAT_DOCLANG);
+
+    // No route asked for, none reported: nothing is sent, nothing is
+    // recorded, and the page says so. The default preset is the 500M.
+    for (const auto& [name, options] : {std::pair{"default preset", vlmv1::ConvertOptions()},
+                                        std::pair{"500M preset", preset_500m},
+                                        std::pair{"500M repository", raw_500m}}) {
+        Collected out = convert(channel, options, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(name) + " converts: " + out.status.error_message());
+        require(!fake->last_request().contains("mm_processor_kwargs"),
+                std::string(name) + ": no route is sent when the endpoint decides");
+        require(!out.documents[0].has_density_route(),
+                std::string(name) + ": a route nobody named is not recorded");
+        require(count(out.documents[0], vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) == 1,
+                std::string(name) + ": a route nobody named is a warning");
+    }
+    {
+        // An answer whose route is not a boolean names no route.
+        Collected out = convert(channel, preset_500m, {page(1, "DOCLANGPAGE ROUTEJUNK")});
+        require(out.status.ok() && out.documents.size() == 1 &&
+                    !out.documents[0].has_density_route() &&
+                    count(out.documents[0], vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) ==
+                        1,
+                "a route that is not a boolean is not a route");
+    }
+
+    // A route the caller asks for reaches the wire under the key vLLM hands
+    // to the model's processor, and rides the page as the request's word.
+    for (const auto& [route, fine] : {std::pair{vlmv1::DOC_LANG_DENSITY_ROUTE_FINE, true},
+                                      std::pair{vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE, false}}) {
+        for (const vlmv1::ConvertOptions& base :
+             {vlmv1::ConvertOptions(), preset_500m, raw_500m, raw_other}) {
+            Collected out = convert(channel, with_route(base, route), {page(1, "DOCLANGPAGE")});
+            const std::string name = vlmv1::DocLangDensityRoute_Name(route);
+            require(out.status.ok() && out.documents.size() == 1,
+                    name + " converts: " + out.status.error_message());
+            const nlohmann::json body = fake->last_request();
+            require(body.contains("mm_processor_kwargs") &&
+                        body["mm_processor_kwargs"] == nlohmann::json{{"fine_route", fine}},
+                    name + " is sent as mm_processor_kwargs.fine_route: " + body.dump());
+            const vlmv1::PageDocument& document = out.documents[0];
+            require(document.density_route().route() == route &&
+                        document.density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_REQUEST,
+                    name + " rides the page as the request's route");
+            require(count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) == 0 &&
+                        count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED) == 0,
+                    name + " raises no route warning");
+        }
+    }
+
+    // An endpoint that runs the router says which route it took, and its
+    // word is the one recorded.
+    for (const auto& [marker, route] :
+         {std::pair{"DOCLANGPAGE ROUTEFINE", vlmv1::DOC_LANG_DENSITY_ROUTE_FINE},
+          std::pair{"DOCLANGPAGE ROUTECOARSE", vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE}}) {
+        Collected out = convert(channel, vlmv1::ConvertOptions(), {page(1, marker)});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(marker) + " converts: " + out.status.error_message());
+        const vlmv1::PageDocument& document = out.documents[0];
+        require(!fake->last_request().contains("mm_processor_kwargs"),
+                std::string(marker) + ": the request still names no route");
+        require(document.density_route().route() == route &&
+                    document.density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_ENDPOINT,
+                std::string(marker) + ": the endpoint's route is recorded");
+        require(count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) == 0,
+                std::string(marker) + ": a reported route is no warning");
+    }
+    {
+        // Asked for fine, read coarse: the page carries what happened and
+        // says the request was not honoured.
+        Collected out =
+            convert(channel, with_route(preset_500m, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                    {page(1, "DOCLANGPAGE ROUTECOARSE")});
+        require(out.status.ok() && out.documents.size() == 1, "a refused route still converts");
+        const vlmv1::PageDocument& document = out.documents[0];
+        require(document.density_route().route() == vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE &&
+                    document.density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_ENDPOINT,
+                "the endpoint's route wins over the one asked for");
+        require(count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED) == 1,
+                "a route the endpoint did not take is a warning");
+    }
+    {
+        // An answer that does not map keeps its route beside the raw text.
+        Collected out =
+            convert(channel, with_route(preset_500m, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                    {page(1, "RAWTEXT")});
+        require(out.raws.size() == 1 &&
+                    out.raws[0].error_code() == vlmv1::PAGE_ERROR_CODE_UNMAPPABLE_OUTPUT,
+                "prose where DocLang was asked for is a PageRaw");
+        require(out.raws[0].density_route().route() == vlmv1::DOC_LANG_DENSITY_ROUTE_FINE &&
+                    out.raws[0].density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_REQUEST,
+                "a PageRaw keeps the route its answer was read on");
+        // A page the endpoint failed has no route to report.
+        out = convert(channel, with_route(preset_500m, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                      {page(1, "REFUSE")});
+        require(out.raws.size() == 1 && !out.raws[0].has_density_route(),
+                "a failed call reports no route");
+    }
+
+    // Models with one route: nothing is sent, nothing is warned about, and
+    // asking for a route is refused before a page is read.
+    for (const vlmv1::ConvertOptions& options : {preset_2b, raw_2b}) {
+        Collected out = convert(channel, options, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1 &&
+                    !out.documents[0].has_density_route() &&
+                    count(out.documents[0], vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) ==
+                        0,
+                "the 2B has one route and raises no route warning");
+        require(!fake->last_request().contains("mm_processor_kwargs"), "the 2B is sent no route");
+        const long before = fake->calls.load();
+        out = convert(channel, with_route(options, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                      {page(1, "DOCLANGPAGE")});
+        require(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    out.status.error_message().contains("density_route"),
+                "a route for the 2B is INVALID_ARGUMENT: " + out.status.error_message());
+        require(fake->calls.load() == before, "a refused route sends nothing");
+    }
+    {
+        Collected out = convert(channel, doctags_options(), {page(1, "plain")});
+        require(out.status.ok() && out.documents.size() == 1 &&
+                    !out.documents[0].has_density_route() &&
+                    out.documents[0].warnings_size() == 0,
+                "a DocTags model raises no route warning");
+        out = convert(channel, with_route(doctags_options(), vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE),
+                      {page(1, "plain")});
+        require(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    out.status.error_message().contains("RESPONSE_FORMAT_DOCLANG"),
+                "a route with a format other than DocLang is INVALID_ARGUMENT: " +
+                    out.status.error_message());
+        out = convert(channel,
+                      with_route(preset_500m, static_cast<vlmv1::DocLangDensityRoute>(7)),
+                      {page(1, "DOCLANGPAGE")});
+        require(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT,
+                "a route outside the enum is INVALID_ARGUMENT");
     }
 }
 
@@ -1841,6 +2018,7 @@ int main() {
         verify_stop_and_max_tokens(server.channel, &fake);
         verify_granite_v2_and_doclang_tasks(server.channel, &fake);
         verify_stop_reason_names_a_matched_stop(server.channel);
+        verify_density_route(server.channel, &fake);
         verify_golden_request(server.channel, &fake);
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);

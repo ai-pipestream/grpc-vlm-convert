@@ -269,12 +269,43 @@ bool resolve_doclang_prompt(const vlmv1::DocLangOptions& doclang, vlmv1::Respons
     return true;
 }
 
+bool has_density_router(const vlmv1::ConvertOptions& options, const std::string& model) {
+    return options.preset() == vlmv1::VLM_PRESET_UNSPECIFIED ||
+           options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M ||
+           (options.preset() == vlmv1::VLM_PRESET_RAW && model == kGraniteV2Repo500m);
+}
+
+bool resolve_density_route(const vlmv1::ConvertOptions& options, vlmv1::ResponseFormat format,
+                           const std::string& model, std::optional<bool>* fine_route,
+                           std::string* error) {
+    fine_route->reset();
+    const vlmv1::DocLangDensityRoute route = options.doclang().density_route();
+    if (route == vlmv1::DOC_LANG_DENSITY_ROUTE_UNSPECIFIED) {
+        return true;
+    }
+    if (route != vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE &&
+        route != vlmv1::DOC_LANG_DENSITY_ROUTE_FINE) {
+        *error = "unknown doclang.density_route value: " + std::to_string(static_cast<int>(route));
+        return false;
+    }
+    if (format != vlmv1::RESPONSE_FORMAT_DOCLANG) {
+        *error = "doclang.density_route needs response format RESPONSE_FORMAT_DOCLANG, not " +
+                 vlmv1::ResponseFormat_Name(format);
+        return false;
+    }
+    if (options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B ||
+        (options.preset() == vlmv1::VLM_PRESET_RAW && model == kGraniteV2Repo2b)) {
+        *error = "doclang.density_route does not apply to Granite Docling v2 2B: it has one "
+                 "vision route and no density router";
+        return false;
+    }
+    *fine_route = route == vlmv1::DOC_LANG_DENSITY_ROUTE_FINE;
+    return true;
+}
+
 void apply_granite_docling_v2_settings(const vlmv1::ConvertOptions& options, bool prompt_given,
                                        VlmCall* call) {
-    const bool preset_500m =
-        options.preset() == vlmv1::VLM_PRESET_UNSPECIFIED ||
-        options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M ||
-        (options.preset() == vlmv1::VLM_PRESET_RAW && call->model == kGraniteV2Repo500m);
+    const bool preset_500m = has_density_router(options, call->model);
     const bool preset_2b =
         options.preset() == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B ||
         (options.preset() == vlmv1::VLM_PRESET_RAW && call->model == kGraniteV2Repo2b);

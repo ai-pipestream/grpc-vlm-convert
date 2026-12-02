@@ -69,6 +69,23 @@ bool resolve_doclang_prompt(const ai::pipestream::vlm::v1::DocLangOptions& docla
                             ai::pipestream::vlm::v1::ResponseFormat format,
                             std::string* prompt_override, std::string* error);
 
+// Whether the request's model is Granite Docling v2 500M, the one model
+// here with two vision routes and a density router: the default preset, the
+// typed one, or VLM_PRESET_RAW naming its repository. `model` is the name
+// resolve_request resolved.
+bool has_density_router(const ai::pipestream::vlm::v1::ConvertOptions& options,
+                        const std::string& model);
+
+// Validates ConvertOptions.doclang.density_route against `format` and the
+// model, and turns it into the request's fine_route: unset when the request
+// leaves the route to the endpoint. Returns false and populates `error` for
+// a value outside the enum, a format other than DocLang, or Granite Docling
+// v2 2B, which has one route.
+bool resolve_density_route(const ai::pipestream::vlm::v1::ConvertOptions& options,
+                           ai::pipestream::vlm::v1::ResponseFormat format,
+                           const std::string& model, std::optional<bool>* fine_route,
+                           std::string* error);
+
 // Applies docling's Granite Docling v2 generation settings (stop strings
 // "</doclang>" and "<|end_of_text|>", temperature 0.0, skip_special_tokens
 // false, include_stop_str_in_output true, and 8192/16384 max_tokens) when

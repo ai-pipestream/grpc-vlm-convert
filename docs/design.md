@@ -327,6 +327,12 @@ reported, never dropped in silence:
   no cell tokens). The `TableItem` stays with its box and captions and an
   empty `TableData`; the warning carries its ref, so a table whose
   structure never arrived cannot pass for one that mapped.
+- `PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED`: a Granite Docling v2 500M
+  page read on a vision route nobody named (section 5, the density
+  route). Behind an endpoint that does not run the model's router that is
+  the coarse route, dense pages included.
+- `PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED`: the request asked for
+  one vision route and the endpoint reported the other.
 
 DocLang layout-only answers (tasks with `layout` and without `ocr`)
 locate elements and give them no text. A located heading, text, caption
@@ -594,6 +600,38 @@ token id), and the model's own end as `"stop"` with `stop_reason` null:
 the first is `VLM_STOP_REASON_STOP_SEQUENCE`, the second
 `VLM_STOP_REASON_END_OF_SEQUENCE`. `finish_reason` keeps the provider's
 spelling.
+
+### The density route (Granite Docling v2 500M)
+
+The 500M reads a page on one of two vision routes: coarse, 64 image
+tokens per tile, or fine, 256. A small density router in the model's
+weights scores the page (one pass of the vision encoder) and sends a
+dense one, small print, formulas, close columns, down the fine route.
+Under Transformers the router runs inside the model. Under vLLM it does
+not: the client is expected to run it and name the route with each
+request, and a request that names none is read on the coarse route.
+
+This server loads no weights, so it does not run the router. The serving
+endpoint does:
+
+- `DocLangOptions.density_route` unset: the request names no route and
+  the endpoint decides. An endpoint that routes says which route it took
+  in its answer, as a top-level `"mm_processor_kwargs": {"fine_route":
+  true or false}` beside `choices`, the shape a request names one in.
+- `DocLangOptions.density_route` coarse or fine: sent with every page as
+  `"mm_processor_kwargs": {"fine_route": false or true}`, for a caller
+  that knows its pages or runs the router itself. vLLM takes the field
+  only when started with `--trust-request-mm-kwargs`.
+
+Each page says what it was read on in `PageDocument.density_route` (and
+`PageRaw.density_route` when the answer did not map): the route, and
+whether the endpoint reported it (`DENSITY_ROUTE_SOURCE_ENDPOINT`) or it
+is only the one the request sent (`DENSITY_ROUTE_SOURCE_REQUEST`, which
+an endpoint is free to ignore). When neither named a route the field is
+unset and the page carries `PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED`:
+plain vLLM in front of the 500M warns on every page until something in
+front of it routes. A route for the 2B, which has one, or with a format
+other than DocLang is `INVALID_ARGUMENT`.
 
 ## 6. Coordinator contract
 

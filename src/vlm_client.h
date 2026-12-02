@@ -49,6 +49,12 @@ struct VlmCall {
         std::optional<bool> include_stop_str_in_output;
     };
     Sampling sampling{};
+    // The vision route a model with two of them should read the page on:
+    // sent as "mm_processor_kwargs": {"fine_route": <value>} (the name
+    // Granite Docling v2 500M's processor takes it by; vLLM needs
+    // --trust-request-mm-kwargs to pass it on). Unset leaves the key out,
+    // so the endpoint decides.
+    std::optional<bool> fine_route;
     // PNG-encoded page raster, viewed rather than copied: the caller keeps
     // the bytes alive for the call (the service's worker owns the one copy
     // of each page).
@@ -153,6 +159,11 @@ struct VlmResult {
     // The model the endpoint says answered, which is not always the one
     // the call asked for; empty when it echoed none.
     std::string model;
+    // The vision route the endpoint says it read the page on: a top-level
+    // "mm_processor_kwargs": {"fine_route": true or false} in its answer.
+    // Unset when the answer carried none, which is every endpoint that does
+    // not route (plain vLLM echoes nothing).
+    std::optional<bool> fine_route;
     // Token usage the endpoint reported; has_usage is false when absent.
     bool has_usage = false;
     uint64_t prompt_tokens = 0;

@@ -146,6 +146,9 @@ struct PageJob {
     std::string model;
     // Set for a Nemotron Parse double or triple pass.
     std::optional<NemotronPasses> nemotron;
+    // The model has a density router (Granite Docling v2 500M), so a page
+    // nobody names a route for is reported.
+    bool density_router = false;
     // The page's share of the stream's and the process's buffer budgets,
     // given back when the job is destroyed: once its answer is mapped, or
     // when a halted stream skips it.
@@ -284,6 +287,15 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             prompt = doclang_prompt;
         }
     }
+    std::optional<bool> fine_route;
+    if (std::string route_error;
+        !resolve_density_route(options, format, model, &fine_route, &route_error)) {
+        return client_error(grpc::StatusCode::INVALID_ARGUMENT, route_error);
+    }
+    // The warning for a route nobody named points at density_route, so it
+    // is raised only where that option is accepted: a DocLang answer.
+    const bool density_router =
+        format == vlmv1::RESPONSE_FORMAT_DOCLANG && has_density_router(options, model);
     const size_t concurrency =
         options.concurrency() == 0
             ? config_.concurrency
@@ -477,6 +489,18 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 }
             }
         }
+        // The vision route the page was read on: the endpoint's word when it
+        // gave one, else the route the request sent. Neither means nobody
+        // knows, and nothing is recorded.
+        std::optional<vlmv1::DensityRouteUsed> density_route;
+        if (result.ok && (result.fine_route || job.call.fine_route)) {
+            density_route.emplace();
+            const bool fine = result.fine_route ? *result.fine_route : *job.call.fine_route;
+            density_route->set_route(fine ? vlmv1::DOC_LANG_DENSITY_ROUTE_FINE
+                                          : vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE);
+            density_route->set_source(result.fine_route ? vlmv1::DENSITY_ROUTE_SOURCE_ENDPOINT
+                                                        : vlmv1::DENSITY_ROUTE_SOURCE_REQUEST);
+        }
         if (!result.ok) {
             auto* raw = event->mutable_page_raw();
             raw->set_page_no(page.page_no);
@@ -505,6 +529,30 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             // Items carry the generation in their source lists; a fragment
             // with no items has nowhere else to say how its answer ended.
             *document->mutable_generation() = page.generation;
+            if (density_route) {
+                *document->mutable_density_route() = *density_route;
+            }
+            // A dense page read on the coarse route is a worse page that
+            // looks like any other, so a route nobody named is said aloud,
+            // and so is an endpoint that took the route it was not asked
+            // for.
+            if (job.density_router && !density_route) {
+                vlmv1::PageWarning& warning = warnings.emplace_back();
+                warning.set_code(vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED);
+                warning.set_message(
+                    "the request named no vision route and the endpoint did not report one; an "
+                    "endpoint that does not run the density router reads every page on the "
+                    "coarse route (64 image tokens per tile), dense pages included");
+            } else if (job.call.fine_route && result.fine_route &&
+                       *job.call.fine_route != *result.fine_route) {
+                vlmv1::PageWarning& warning = warnings.emplace_back();
+                warning.set_code(vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED);
+                warning.set_message(
+                    std::string("the request asked for the ") +
+                    (*job.call.fine_route ? "fine" : "coarse") +
+                    " vision route and the endpoint reported the " +
+                    (*result.fine_route ? "fine" : "coarse") + " one");
+            }
             // What the mapper cut to a server cap rides beside the
             // fragment, so a short table never passes for a complete one.
             // The same goes for an answer the model did not finish: the
@@ -538,6 +586,9 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             // An answer cut off at max_tokens is the usual reason it no
             // longer parses; the stop reason is what tells the caller so.
             *raw->mutable_generation() = page.generation;
+            if (density_route) {
+                *raw->mutable_density_route() = *density_route;
+            }
         }
         return true;
     };
@@ -704,12 +755,14 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         apply_granite_docling_v2_settings(options,
                                           !options.prompt().empty() || !doclang_prompt.empty(),
                                           &call);
+        call.fine_route = fine_route;
         jobs.push(PageJob{
             .image = std::move(*request.mutable_page_image()),
             .call = std::move(call),
             .format = format,
             .model = model,
             .nemotron = nemotron,
+            .density_router = density_router,
             .stream_bytes = std::move(stream_lease),
             .process_bytes = std::move(process_lease),
         });

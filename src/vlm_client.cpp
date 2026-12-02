@@ -516,6 +516,11 @@ VlmResult generate(const VlmCall& call) {
         if (sampling.include_stop_str_in_output) {
             body["include_stop_str_in_output"] = *sampling.include_stop_str_in_output;
         }
+        // The route is the model processor's own argument, so it travels
+        // under the key vLLM hands to the processor.
+        if (call.fine_route) {
+            body["mm_processor_kwargs"] = {{"fine_route", *call.fine_route}};
+        }
         payload = body.dump();
     }
     httplib::Headers headers;
@@ -668,6 +673,16 @@ VlmResult generate(const VlmCall& call) {
     if (const auto model = parsed.find("model");
         model != parsed.end() && model->is_string()) {
         result.model = model->get<std::string>();
+    }
+    // An endpoint that picks the vision route says which one it took, in
+    // the shape the request names one. Only a boolean counts: anything else
+    // leaves the route unknown rather than guessed.
+    if (const auto kwargs = parsed.find("mm_processor_kwargs");
+        kwargs != parsed.end() && kwargs->is_object()) {
+        if (const auto fine = kwargs->find("fine_route");
+            fine != kwargs->end() && fine->is_boolean()) {
+            result.fine_route = fine->get<bool>();
+        }
     }
     if (const auto usage = parsed.find("usage");
         usage != parsed.end() && usage->is_object()) {
