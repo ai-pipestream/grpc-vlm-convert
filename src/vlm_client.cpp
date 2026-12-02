@@ -661,6 +661,10 @@ VlmResult generate(const VlmCall& call) {
         reason != choices[0].end() && reason->is_string()) {
         result.finish_reason = reason->get<std::string>();
     }
+    if (const auto matched = choices[0].find("stop_reason");
+        matched != choices[0].end() && (matched->is_string() || matched->is_number())) {
+        result.stop_matched = true;
+    }
     if (const auto model = parsed.find("model");
         model != parsed.end() && model->is_string()) {
         result.model = model->get<std::string>();

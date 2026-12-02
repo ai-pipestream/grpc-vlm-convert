@@ -436,7 +436,9 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             const auto& reason = result.finish_reason;
             if (reason == "length") {
                 page.generation.set_stop_reason(docv1::VLM_STOP_REASON_LENGTH);
-            } else if (reason == "stop_sequence") {
+            } else if (reason == "stop_sequence" || (reason == "stop" && result.stop_matched)) {
+                // vLLM spells both endings "stop" and names the stop string
+                // or token that matched beside it.
                 page.generation.set_stop_reason(docv1::VLM_STOP_REASON_STOP_SEQUENCE);
             } else if (reason == "stop" || reason == "end_of_sequence") {
                 page.generation.set_stop_reason(docv1::VLM_STOP_REASON_END_OF_SEQUENCE);

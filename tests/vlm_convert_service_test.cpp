@@ -233,6 +233,15 @@ struct FakeVlm {
             if (png.contains("NOMODEL")) {
                 reply.erase("model");
             }
+            // vLLM names what ended a "stop" finish beside it: the stop
+            // string, a stop token id, or null for the model's own end.
+            if (png.contains("STOPSTRING")) {
+                reply["choices"][0]["stop_reason"] = "</doclang>";
+            } else if (png.contains("STOPTOKEN")) {
+                reply["choices"][0]["stop_reason"] = 100257;
+            } else if (png.contains("STOPNULL")) {
+                reply["choices"][0]["stop_reason"] = nullptr;
+            }
             response.set_content(reply.dump(), "application/json");
         });
         port = server.bind_to_any_port("127.0.0.1");
@@ -860,6 +869,34 @@ void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& c
                 "doclang tasks on non-DOCLANG format is INVALID_ARGUMENT");
     }
     require(fake->calls.load() == calls_before, "rejected doclang options never call the model");
+}
+
+// vLLM ends a generation on a request's stop string with finish_reason
+// "stop" and names the string in stop_reason; the model's own end is
+// "stop" with stop_reason null. The Granite Docling v2 presets send
+// </doclang> as a stop string, so every page ends on it (#48).
+void verify_stop_reason_names_a_matched_stop(const std::shared_ptr<grpc::Channel>& channel) {
+    vlmv1::ConvertOptions options;
+    options.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+    for (const auto& [marker, expected] : {
+             std::pair{"DOCLANGPAGE STOPSTRING", docv1::VLM_STOP_REASON_STOP_SEQUENCE},
+             std::pair{"DOCLANGPAGE STOPTOKEN", docv1::VLM_STOP_REASON_STOP_SEQUENCE},
+             std::pair{"DOCLANGPAGE STOPNULL", docv1::VLM_STOP_REASON_END_OF_SEQUENCE},
+             std::pair{"DOCLANGPAGE", docv1::VLM_STOP_REASON_END_OF_SEQUENCE},
+         }) {
+        Collected out = convert(channel, options, {page(1, marker)});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(marker) + " converts: " + out.status.error_message());
+        const docv1::GenerationSource& generation = out.documents[0].generation();
+        require(generation.finish_reason() == "stop",
+                std::string(marker) + ": the provider's spelling is kept");
+        require(generation.stop_reason() == expected,
+                std::string(marker) + ": typed stop reason is " +
+                    docv1::VlmStopReason_Name(generation.stop_reason()) + ", expected " +
+                    docv1::VlmStopReason_Name(expected));
+        require(!generation.has_truncation(),
+                std::string(marker) + ": a stop string is a finished answer");
+    }
 }
 
 // Alternate readings: one JSON key out, hypotheses back on the fragment's
@@ -1725,6 +1762,7 @@ int main() {
         verify_response_format_raw(server.channel, &fake);
         verify_stop_and_max_tokens(server.channel, &fake);
         verify_granite_v2_and_doclang_tasks(server.channel, &fake);
+        verify_stop_reason_names_a_matched_stop(server.channel);
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);
         verify_truncated_generation(server.channel);

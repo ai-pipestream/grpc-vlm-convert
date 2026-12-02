@@ -144,6 +144,12 @@ struct VlmResult {
     // "content_filter", ...); empty when it reported none. A "length" stop
     // means the answer was cut at max_tokens and the page is short.
     std::string finish_reason;
+    // True when the endpoint also said which stop string or stop token
+    // ended the answer: vLLM's choices[0].stop_reason, a string or a token
+    // id, null or absent when the model ended on its own end-of-sequence
+    // token. It is what tells a "stop" finish on a request's stop string
+    // from one on the model's own end.
+    bool stop_matched = false;
     // The model the endpoint says answered, which is not always the one
     // the call asked for; empty when it echoed none.
     std::string model;

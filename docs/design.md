@@ -573,6 +573,14 @@ for North Micro Vision). The
 `nemotron_parse_v3_5` format brings docling's own page settings with it,
 whatever the preset (section 3, Nemotron Parse double and triple pass).
 
+How an answer ended is typed on the page's `GenerationSource`. vLLM
+reports a generation that ended on one of the request's stop strings as
+`finish_reason: "stop"` with `stop_reason` naming the string (or the stop
+token id), and the model's own end as `"stop"` with `stop_reason` null:
+the first is `VLM_STOP_REASON_STOP_SEQUENCE`, the second
+`VLM_STOP_REASON_END_OF_SEQUENCE`. `finish_reason` keeps the provider's
+spelling.
+
 ## 6. Coordinator contract
 
 `COLLECTOR_VLM` in gRParse:
