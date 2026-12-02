@@ -333,6 +333,21 @@ reported, never dropped in silence:
   the coarse route, dense pages included.
 - `PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED`: the request asked for
   one vision route and the endpoint reported the other.
+- `PAGE_WARNING_CODE_ELEMENT_INCOMPLETE`: a DocLang answer that ended
+  inside an element, cut off at `max_tokens` in the middle of a table or
+  a paragraph. The element is mapped from what arrived of it and the
+  warning carries its ref.
+
+A DocLang answer with no closing `</doclang>` is read to its end, where
+docling reads no fragment. Two things leave the tag off: a cut at
+`max_tokens`, which hits the long pages (a newspaper page with 201
+finished elements and one unfinished used to come back as a `PageRaw`
+with none of them), and an endpoint that strips the `</doclang>` stop
+string. Whole elements map as they are; a tag the cut left half written
+is dropped rather than read as text; only the element the answer broke
+off inside raises `PAGE_WARNING_CODE_ELEMENT_INCOMPLETE`. An answer
+with no `<doclang` at all, or one that builds no item, is still a
+`PageRaw`.
 
 DocLang layout-only answers (tasks with `layout` and without `ocr`)
 locate elements and give them no text. A located heading, text, caption

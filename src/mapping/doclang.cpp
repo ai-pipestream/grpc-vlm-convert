@@ -104,11 +104,40 @@ class DocLangBuilder {
         }
     }
 
-    void walk_root(const MarkupNode& root) {
+    // `unfinished` is the top-level element the answer broke off inside,
+    // or nullptr: it is mapped from what arrived of it like any other, and
+    // the page says which item that is.
+    void walk_root(const MarkupNode& root, const MarkupNode* unfinished) {
         for (const auto& child : root.children) {
-            if (!child->is_text()) {
-                dispatch(*child, LayoutWriter::kBody);
+            if (child->is_text()) {
+                continue;
             }
+            const int tables = out_->tables_size();
+            const int pictures = out_->pictures_size();
+            const int groups = out_->groups_size();
+            const int texts = out_->texts_size();
+            dispatch(*child, LayoutWriter::kBody);
+            if (child.get() != unfinished) {
+                continue;
+            }
+            // The item the element became: its table or picture when it is
+            // one, else the first group or text it built.
+            std::string ref;
+            if (out_->tables_size() > tables) {
+                ref = body_child_ref(BodyChild::TABLE, tables);
+            } else if (out_->pictures_size() > pictures) {
+                ref = body_child_ref(BodyChild::PICTURE, pictures);
+            } else if (out_->groups_size() > groups) {
+                ref = body_child_ref(BodyChild::GROUP, groups);
+            } else if (out_->texts_size() > texts) {
+                ref = body_child_ref(BodyChild::TEXT, texts);
+            }
+            add_warning(w_.warnings(), vlmv1::PAGE_WARNING_CODE_ELEMENT_INCOMPLETE,
+                        "the answer ends inside a <" + child->tag +
+                            "> element that never closes; " +
+                            (ref.empty() ? "nothing of it could be mapped"
+                                         : "its item holds only the part that arrived"),
+                        ref);
         }
     }
 
@@ -1006,8 +1035,20 @@ class DocLangBuilder {
     Box inline_box_;
 };
 
-// _DOCLANG_OPEN_RE then the first </doclang> after "<doclang".
-std::optional<std::string> doclang_fragment(const std::string& text) {
+// _DOCLANG_OPEN_RE then the first </doclang> after "<doclang". Docling
+// stops there: an answer with no closing tag is no fragment. Here it is
+// read to its end instead, because both ways a model leaves the tag off
+// are answers with a page in them: cut off at max_tokens (the long pages,
+// which lose the most), and an endpoint that strips the </doclang> stop
+// string. A tag the cut left half written is dropped, so its characters
+// never pass for text.
+struct DocLangFragment {
+    std::string xml;
+    // False when the answer ended before </doclang>.
+    bool closed = true;
+};
+
+std::optional<DocLangFragment> doclang_fragment(const std::string& text) {
     bool open = false;
     for (size_t at = text.find("<doclang"); at != std::string::npos;
          at = text.find("<doclang", at + 1)) {
@@ -1025,22 +1066,46 @@ std::optional<std::string> doclang_fragment(const std::string& text) {
     }
     const size_t start = text.find("<doclang");
     const size_t end = text.find("</doclang>", start);
-    if (end == std::string::npos) {
-        return std::nullopt;
+    if (end != std::string::npos) {
+        return DocLangFragment{.xml = text.substr(start, end + 10 - start), .closed = true};
     }
-    return text.substr(start, end + 10 - start);
+    DocLangFragment open_ended{.xml = text.substr(start), .closed = false};
+    const size_t last_open = open_ended.xml.rfind('<');
+    if (last_open != std::string::npos && last_open > 0 &&
+        open_ended.xml.find('>', last_open) == std::string::npos) {
+        open_ended.xml.resize(last_open);
+    }
+    return open_ended;
+}
+
+// The top-level element an open-ended answer broke off inside: the last
+// thing under the root, when it is an element whose closing tag never
+// came. nullptr when the answer ended between elements (only the root's
+// own closing tag is missing).
+const MarkupNode* unfinished_element(const MarkupNode& root) {
+    for (auto it = root.children.rbegin(); it != root.children.rend(); ++it) {
+        const MarkupNode& child = **it;
+        if (child.is_text()) {
+            if (blank(child.text)) {
+                continue;
+            }
+            return nullptr;
+        }
+        return child.closed ? nullptr : &child;
+    }
+    return nullptr;
 }
 
 }  // namespace
 
 bool map_doclang(const std::string& text, const PageContext& page, docv1::Document* out,
                  std::string* error, std::vector<vlmv1::PageWarning>* warnings) {
-    const std::optional<std::string> fragment = doclang_fragment(text);
+    const std::optional<DocLangFragment> fragment = doclang_fragment(text);
     if (!fragment) {
         *error = "No <doclang> XML fragment found in VLM response.";
         return false;
     }
-    const std::unique_ptr<MarkupNode> parsed = parse_markup(*fragment, MarkupMode::kXml);
+    const std::unique_ptr<MarkupNode> parsed = parse_markup(fragment->xml, MarkupMode::kXml);
     const MarkupNode* root = find_element(*parsed, "doclang");
     if (root == nullptr) {
         *error = "No <doclang> XML fragment found in VLM response.";
@@ -1049,7 +1114,7 @@ bool map_doclang(const std::string& text, const PageContext& page, docv1::Docume
     LayoutWriter w(page, out, warnings);
     DocLangBuilder builder(w, page, out);
     builder.set_resolution(*root);
-    builder.walk_root(*root);
+    builder.walk_root(*root, fragment->closed ? nullptr : unfinished_element(*root));
     // "<doclang></doclang>" is the model declaring a page with nothing on
     // it. A root that holds text or elements the walk built no item from
     // is an answer the mapper could not use.

@@ -28,6 +28,11 @@ struct MarkupNode {
     std::string text;
     std::vector<std::pair<std::string, std::string>> attrs;
     std::vector<std::unique_ptr<MarkupNode>> children;
+    // True for an element whose own closing tag was read, or that was
+    // written empty ("<x/>", an HTML void element). False for one the end
+    // of input, an outer closing tag or an HTML sibling ended, and for a
+    // text node.
+    bool closed = false;
 
     bool is_text() const { return tag.empty(); }
     bool has_attr(std::string_view name) const;

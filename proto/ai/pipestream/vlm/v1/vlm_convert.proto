@@ -351,7 +351,9 @@ enum ResponseFormat {
   RESPONSE_FORMAT_PLAINTEXT = 5;
   // docling "doclang": the DocLang XML vocabulary (docling-core's
   // DocLangDocDeserializer). The first <doclang>...</doclang> fragment is
-  // read; <location> quartets become per-item boxes.
+  // read; <location> quartets become per-item boxes. An answer whose
+  // </doclang> never came (cut off at max_tokens, or the endpoint stripped
+  // the stop string) is read to its end, which docling does not do.
   RESPONSE_FORMAT_DOCLANG = 6;
   // docling "deepseekocr_markdown": DeepSeek-OCR grounding output,
   // <|ref|>label<|/ref|><|det|>[[x1, y1, x2, y2]]<|/det|> lines on a 0-1000
@@ -552,6 +554,14 @@ enum PageWarningCode {
   // other. The page's density_route carries the endpoint's; the message
   // names both.
   PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED = 12;
+  // A DocLang answer ended inside an element: cut off at max_tokens in the
+  // middle of a table or a paragraph, so the element and the answer never
+  // close. The elements before it are whole. This one is in the fragment
+  // too, built from the part of it that arrived: a table holds the rows
+  // that came, a text its first words. ref names its item; empty when
+  // nothing of it could be mapped. A page cut this way also carries
+  // PAGE_WARNING_CODE_GENERATION_TRUNCATED when the endpoint said so.
+  PAGE_WARNING_CODE_ELEMENT_INCOMPLETE = 13;
 }
 
 // Unmapped model output or a page failure.

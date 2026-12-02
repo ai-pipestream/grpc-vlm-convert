@@ -158,6 +158,7 @@ class TreeBuilder {
         stack_.back()->children.push_back(std::move(node));
         const bool empty = tag.self_closing ||
                            (mode_ == MarkupMode::kHtml && contains(kVoidTags, tag.name));
+        raw->closed = empty;
         if (!empty && stack_.size() <= kMaxMarkupDepth) {
             stack_.push_back(raw);
         }
@@ -166,6 +167,7 @@ class TreeBuilder {
     void close(const std::string& name) {
         for (size_t i = stack_.size() - 1; i > 0; i--) {
             if (stack_[i]->tag == name) {
+                stack_[i]->closed = true;
                 stack_.resize(i);
                 return;
             }

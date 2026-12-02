@@ -180,6 +180,14 @@ struct FakeVlm {
                 content =
                     "[{\"bbox\": [10, 10, 200, 40], \"category\": \"Title\", \"text\": "
                     "\"# Dots Title\"}]";
+            } else if (png.contains("DOCLANGCUT")) {
+                // A long page cut off at max_tokens: one whole element, then
+                // one that breaks off, and no closing tag.
+                content =
+                    "<doclang><heading level=\"1\"><location value=\"0\"/><location value=\"0\"/>"
+                    "<location value=\"256\"/><location value=\"51\"/>Whole Title</heading>"
+                    "<text><location value=\"0\"/><location value=\"60\"/>"
+                    "<location value=\"256\"/><location value=\"90\"/>A paragraph that br";
             } else if (png.contains("DOCLANGPAGE")) {
                 content =
                     "<doclang><default_resolution width=\"512\" height=\"512\"/>"
@@ -1314,6 +1322,40 @@ void verify_truncated_generation(const std::shared_ptr<grpc::Channel>& channel) 
             "a stream of whole answers counts no truncated page");
 }
 
+// A DocLang answer cut off at max_tokens has no closing tag. It is still a
+// page: the elements that finished and the part of the last one that
+// arrived, with the cut said twice, once for the answer and once for the
+// item it landed in (#53). It used to be a PageRaw with nothing mapped.
+void verify_cut_doclang_answer_still_maps(const std::shared_ptr<grpc::Channel>& channel) {
+    vlmv1::ConvertOptions options;
+    options.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+    Collected out = convert(channel, options, {page(1, "DOCLANGCUT-CUTOFF")});
+    require(out.status.ok(), "a cut DocLang answer ends the stream OK: " +
+                                 out.status.error_message());
+    require(out.documents.size() == 1 && out.raws.empty(),
+            "a cut DocLang answer is a PageDocument, not a PageRaw" +
+                (out.raws.empty() ? std::string() : ": " + out.raws[0].error()));
+    const vlmv1::PageDocument& document = out.documents[0];
+    require(document.document().texts_size() == 2 &&
+                document.document().texts(0).has_title() &&
+                document.document().texts(1).text().base().text() == "A paragraph that br",
+            "the whole element and the words of the cut one are kept");
+    bool generation_cut = false;
+    std::string incomplete_ref = "none";
+    for (const vlmv1::PageWarning& warning : document.warnings()) {
+        generation_cut |= warning.code() == vlmv1::PAGE_WARNING_CODE_GENERATION_TRUNCATED;
+        if (warning.code() == vlmv1::PAGE_WARNING_CODE_ELEMENT_INCOMPLETE) {
+            incomplete_ref = warning.ref();
+        }
+    }
+    require(generation_cut, "the page says its answer was cut off");
+    require(incomplete_ref == "#/texts/1",
+            "the page names the item the cut landed in, got " + incomplete_ref);
+    require(out.complete.pages_ok() == 1 && out.complete.pages_failed() == 0 &&
+                out.complete.pages_truncated() == 1,
+            "the trailer counts a converted, truncated page");
+}
+
 // GenerationSource.model is the model that answered. An endpoint that does
 // not say which model that was leaves it unset: the requested name is a
 // request, already recorded in the collector source, and an endpoint that
@@ -2019,6 +2061,7 @@ int main() {
         verify_granite_v2_and_doclang_tasks(server.channel, &fake);
         verify_stop_reason_names_a_matched_stop(server.channel);
         verify_density_route(server.channel, &fake);
+        verify_cut_doclang_answer_still_maps(server.channel);
         verify_golden_request(server.channel, &fake);
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);

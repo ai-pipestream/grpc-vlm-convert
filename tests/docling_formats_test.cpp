@@ -771,6 +771,110 @@ void verify_doclang_rtl_text_is_kept() {
             "doclang: the <rtl> tag itself never reaches the text");
 }
 
+// An answer cut off at max_tokens never writes </doclang>, and the page it
+// was cut on is a long one. Docling reads no fragment from it; this mapper
+// used to follow and return the page as raw text. What arrived is mapped:
+// whole elements as they are, the one the cut landed in from what came of
+// it, and that one is named.
+void verify_doclang_answer_without_closing_tag() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const auto map = [&](const std::string& answer, docv1::Document* doc,
+                         std::vector<vlmv1::PageWarning>* warnings) {
+        std::string error;
+        const bool ok = vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG, answer, page,
+                                                   doc, &error, warnings);
+        return std::pair{ok, error};
+    };
+    const auto incomplete = [](const std::vector<vlmv1::PageWarning>& warnings) {
+        std::vector<std::string> refs;
+        for (const vlmv1::PageWarning& warning : warnings) {
+            if (warning.code() == vlmv1::PAGE_WARNING_CODE_ELEMENT_INCOMPLETE) {
+                refs.push_back(warning.ref());
+            }
+        }
+        return refs;
+    };
+    const std::string head =
+        "<doclang><default_resolution width=\"512\" height=\"512\"/>"
+        "<heading level=\"1\"><location value=\"10\"/><location value=\"10\"/>"
+        "<location value=\"200\"/><location value=\"30\"/>Whole heading</heading>"
+        "<text><location value=\"10\"/><location value=\"40\"/><location value=\"200\"/>"
+        "<location value=\"60\"/>Whole paragraph.</text>";
+
+    {
+        // The endpoint stripped the stop string: every element is whole.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        const auto [ok, error] = map(head, &doc, &warnings);
+        require(ok, "doclang: an answer missing only </doclang> maps: " + error);
+        require(doc.texts_size() == 2 && find_text(doc, "Whole paragraph.") != nullptr,
+                "doclang: both whole elements are kept");
+        require(warnings.empty(), "doclang: whole elements raise no warning");
+    }
+    {
+        // Cut in the middle of a paragraph.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        const auto [ok, error] =
+            map(head + "<text><location value=\"10\"/><location value=\"70\"/>"
+                       "<location value=\"200\"/><location value=\"90\"/>Cut off in the mid",
+                &doc, &warnings);
+        require(ok, "doclang: an answer cut inside a text maps: " + error);
+        require(doc.texts_size() == 3 && find_text(doc, "Cut off in the mid") != nullptr,
+                "doclang: the cut paragraph keeps the words that arrived");
+        require(incomplete(warnings) == std::vector<std::string>{"#/texts/2"},
+                "doclang: the cut paragraph is named as incomplete");
+    }
+    {
+        // Cut in the middle of a table: the rows that came are its rows.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        const auto [ok, error] =
+            map(head + "<table><location value=\"10\"/><location value=\"100\"/>"
+                       "<location value=\"400\"/><location value=\"300\"/>"
+                       "<ched/>A<ched/>B<nl/><fcel/>1<fcel/>2<nl/><fcel/>3<fcel/>",
+                &doc, &warnings);
+        require(ok, "doclang: an answer cut inside a table maps: " + error);
+        require(doc.tables_size() == 1 && doc.tables(0).data().num_rows() >= 2 &&
+                    cell_at(doc.tables(0).data(), 1, 1) != nullptr &&
+                    cell_at(doc.tables(0).data(), 1, 1)->text() == "2",
+                "doclang: the cut table keeps the rows that arrived, got " +
+                    std::to_string(doc.tables_size() == 1 ? doc.tables(0).data().num_rows() : -1));
+        require(doc.texts_size() == 2, "doclang: the elements before the table are whole");
+        require(incomplete(warnings) == std::vector<std::string>{"#/tables/0"},
+                "doclang: the cut table is named as incomplete");
+    }
+    {
+        // Cut in the middle of a tag: the half-written tag is not text.
+        for (const char* tail :
+             {"<text><location value=\"10\"/><location value=\"7", "<text>Words then </te",
+              "<tex"}) {
+            docv1::Document doc;
+            std::vector<vlmv1::PageWarning> warnings;
+            const auto [ok, error] = map(head + tail, &doc, &warnings);
+            require(ok, std::string("doclang: an answer cut inside a tag maps: ") + error);
+            for (const auto& item : doc.texts()) {
+                require(base(item).text().find('<') == std::string::npos &&
+                            base(item).text().find("value=") == std::string::npos,
+                        std::string("doclang: a half-written tag never reaches the text: \"") +
+                            base(item).text() + "\"");
+            }
+            require(find_text(doc, "Whole paragraph.") != nullptr,
+                    "doclang: the whole elements before a cut tag are kept");
+        }
+    }
+    {
+        // Nothing to salvage is still not a page.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        require(!map("I cannot read this page.", &doc, &warnings).first,
+                "doclang: prose with no <doclang> is not a fragment");
+        docv1::Document prose;
+        require(!map("<doclang> is the format I was asked for, but", &prose, &warnings).first,
+                "doclang: prose after an opening tag builds no item and is not a page");
+    }
+}
+
 // The 2B, asked for table, formula and layout together, returns a table's
 // region and caption and no cells. The TableItem stays; the page must say
 // its content is missing (#49); RTX 4080 through vLLM, 2026-12-01.
@@ -883,6 +987,7 @@ int main() {
         verify_doclang_inline_runs_keep_the_host_box();
         verify_doclang_table_without_cells_is_reported();
         verify_doclang_rtl_text_is_kept();
+        verify_doclang_answer_without_closing_tag();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
