@@ -128,7 +128,8 @@ bool read_tag(std::string_view text, size_t pos, MarkupMode mode, Tag* tag, size
 
 class TreeBuilder {
   public:
-    explicit TreeBuilder(MarkupMode mode) : mode_(mode), root_(std::make_unique<MarkupNode>()) {
+    TreeBuilder(MarkupMode mode, std::span<const std::string_view> sibling_blocks)
+        : mode_(mode), sibling_blocks_(sibling_blocks), root_(std::make_unique<MarkupNode>()) {
         root_->tag = "root";
         stack_.push_back(root_.get());
     }
@@ -158,6 +159,7 @@ class TreeBuilder {
         stack_.back()->children.push_back(std::move(node));
         const bool empty = tag.self_closing ||
                            (mode_ == MarkupMode::kHtml && contains(kVoidTags, tag.name));
+        raw->closed = empty;
         if (!empty && stack_.size() <= kMaxMarkupDepth) {
             stack_.push_back(raw);
         }
@@ -166,9 +168,16 @@ class TreeBuilder {
     void close(const std::string& name) {
         for (size_t i = stack_.size() - 1; i > 0; i--) {
             if (stack_[i]->tag == name) {
+                stack_[i]->closed = true;
                 stack_.resize(i);
                 return;
             }
+        }
+        // Nothing open by that name. One block closed with another block's
+        // tag is still closed.
+        if (stack_.size() > 1 && is_sibling_block(name) && is_sibling_block(stack_.back()->tag)) {
+            stack_.back()->closed = true;
+            stack_.pop_back();
         }
     }
 
@@ -206,7 +215,12 @@ class TreeBuilder {
         }
     }
 
+    bool is_sibling_block(std::string_view name) const {
+        return std::ranges::find(sibling_blocks_, name) != sibling_blocks_.end();
+    }
+
     MarkupMode mode_;
+    std::span<const std::string_view> sibling_blocks_;
     std::unique_ptr<MarkupNode> root_;
     std::vector<MarkupNode*> stack_;
 };
@@ -308,8 +322,9 @@ std::string decode_entities(std::string_view text) {
     return out;
 }
 
-std::unique_ptr<MarkupNode> parse_markup(std::string_view text, MarkupMode mode) {
-    TreeBuilder builder(mode);
+std::unique_ptr<MarkupNode> parse_markup(std::string_view text, MarkupMode mode,
+                                         std::span<const std::string_view> sibling_blocks) {
+    TreeBuilder builder(mode, sibling_blocks);
     size_t pos = 0;
     size_t text_start = 0;
     while (pos < text.size()) {

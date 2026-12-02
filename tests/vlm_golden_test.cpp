@@ -5,6 +5,14 @@
 // Needs GRPC_VLM_TEST_ENDPOINT and GRPC_VLM_TEST_PNG (a real page raster
 // file); skips with 77 otherwise, so CI without a VLM server stays green.
 //
+// GRPC_VLM_TEST_PRESET names the preset by its report name
+// ("granite-docling-v2-2b", "granite-docling", ...), so the endpoint gets
+// that preset's own prompt, response format, stop strings and token
+// budget; unset is the server's default preset. GRPC_VLM_TEST_PRESET_RAW
+// replaces only the model name on the wire. The request is built by
+// golden_first_message (golden_request.h), which the hermetic service
+// test checks against a fake endpoint.
+//
 // A skip is only honest where no VLM server is expected. On a host that
 // has one, GRPC_VLM_TEST_REQUIRE_ENDPOINT=1 turns a missing endpoint or
 // raster into a failure, so a suite that ran no real model cannot pass
@@ -24,6 +32,7 @@
 
 #include "config.h"
 #include "fixture.h"
+#include "golden_request.h"
 #include "service/vlm_convert_service.h"
 #include "vlm_client.h"
 
@@ -105,12 +114,11 @@ int main() try {
     grpc::ClientContext context;
     auto stream = stub->ConvertPages(&context);
     vlmv1::ConvertPagesRequest request;
-    // Default preset is Granite-Docling (DocTags); GRPC_VLM_TEST_PRESET_RAW
-    // overrides the model name on the wire for other endpoints.
-    const char* preset_raw = env_or_null("GRPC_VLM_TEST_PRESET_RAW");
-    if (preset_raw != nullptr) {
-        request.mutable_options()->set_preset_raw(preset_raw);
-    }
+    std::string preset_error;
+    require(golden_first_message(env_or_null("GRPC_VLM_TEST_PRESET"),
+                                 env_or_null("GRPC_VLM_TEST_PRESET_RAW"), &request,
+                                 &preset_error),
+            preset_error);
     stream->Write(request);
     request.Clear();
     request.mutable_page_image()->set_page_no(1);

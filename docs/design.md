@@ -321,6 +321,41 @@ reported, never dropped in silence:
   element whose bbox is missing or is not four numbers, a DocTags
   `<loc_>` token that is not a number), counted. Docling skips such a
   dots.ocr element; this server keeps its words.
+- `PAGE_WARNING_CODE_TABLE_CELLS_MISSING`: a DocLang table the model
+  declared and returned no cells for (Granite Docling v2 2B answers the
+  table and layout tasks together with a table's region and caption and
+  no cell tokens). The `TableItem` stays with its box and captions and an
+  empty `TableData`; the warning carries its ref, so a table whose
+  structure never arrived cannot pass for one that mapped.
+- `PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED`: a Granite Docling v2 500M
+  page read on a vision route nobody named (section 5, the density
+  route). Behind an endpoint that does not run the model's router that is
+  the coarse route, dense pages included.
+- `PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED`: the request asked for
+  one vision route and the endpoint reported the other.
+- `PAGE_WARNING_CODE_ELEMENT_INCOMPLETE`: a DocLang answer that ended
+  inside an element, cut off at `max_tokens` in the middle of a table or
+  a paragraph. The element is mapped from what arrived of it and the
+  warning carries its ref.
+
+A DocLang answer with no closing `</doclang>` is read to its end, where
+docling reads no fragment. Two things leave the tag off: a cut at
+`max_tokens`, which hits the long pages (a newspaper page with 201
+finished elements and one unfinished used to come back as a `PageRaw`
+with none of them), and an endpoint that strips the `</doclang>` stop
+string. Whole elements map as they are; a tag the cut left half written
+is dropped rather than read as text; only the element the answer broke
+off inside raises `PAGE_WARNING_CODE_ELEMENT_INCOMPLETE`. An answer
+with no `<doclang` at all, or one that builds no item, is still a
+`PageRaw`.
+
+DocLang layout-only answers (tasks with `layout` and without `ocr`)
+locate elements and give them no text. A located heading, text, caption
+or float-group satellite with no text is kept as an item with its box and
+empty text, and a caption stays linked to its table or picture. The runs
+of a located element's inline content (plain runs, formatting runs,
+inline formulas) carry no location of their own and take their host's
+box; the full-page box is for answers that give no locations at all.
 
 A Nemotron Parse double or triple pass crops at most 80 regions; a page
 with more reports the rest under
@@ -565,10 +600,53 @@ the other `stop: ["</doctag>", "<|end_of_text|>"]` with `max_tokens`
 `skip_special_tokens: false`, `include_stop_str_in_output: true`, and
 `max_tokens` 8192 (500M) or 16384 (2B), with `ConvertOptions.doclang`
 building docling's `<doclang> [<task>, ...]` page prompt when tasks are
-selected; every other preset omits `stop` and uses 4096 (8192 for North
-Micro Vision). The
+selected. A `VLM_PRESET_RAW` request naming one of those repositories is
+the same model, so with no `response_format` of its own its answer is
+mapped as DocLang, like the typed preset's; every other raw model keeps
+the DocTags defaults. Every other preset omits `stop` and uses 4096 (8192
+for North Micro Vision). The
 `nemotron_parse_v3_5` format brings docling's own page settings with it,
 whatever the preset (section 3, Nemotron Parse double and triple pass).
+
+How an answer ended is typed on the page's `GenerationSource`. vLLM
+reports a generation that ended on one of the request's stop strings as
+`finish_reason: "stop"` with `stop_reason` naming the string (or the stop
+token id), and the model's own end as `"stop"` with `stop_reason` null:
+the first is `VLM_STOP_REASON_STOP_SEQUENCE`, the second
+`VLM_STOP_REASON_END_OF_SEQUENCE`. `finish_reason` keeps the provider's
+spelling.
+
+### The density route (Granite Docling v2 500M)
+
+The 500M reads a page on one of two vision routes: coarse, 64 image
+tokens per tile, or fine, 256. A small density router in the model's
+weights scores the page (one pass of the vision encoder) and sends a
+dense one, small print, formulas, close columns, down the fine route.
+Under Transformers the router runs inside the model. Under vLLM it does
+not: the client is expected to run it and name the route with each
+request, and a request that names none is read on the coarse route.
+
+This server loads no weights, so it does not run the router. The serving
+endpoint does:
+
+- `DocLangOptions.density_route` unset: the request names no route and
+  the endpoint decides. An endpoint that routes says which route it took
+  in its answer, as a top-level `"mm_processor_kwargs": {"fine_route":
+  true or false}` beside `choices`, the shape a request names one in.
+- `DocLangOptions.density_route` coarse or fine: sent with every page as
+  `"mm_processor_kwargs": {"fine_route": false or true}`, for a caller
+  that knows its pages or runs the router itself. vLLM takes the field
+  only when started with `--trust-request-mm-kwargs`.
+
+Each page says what it was read on in `PageDocument.density_route` (and
+`PageRaw.density_route` when the answer did not map): the route, and
+whether the endpoint reported it (`DENSITY_ROUTE_SOURCE_ENDPOINT`) or it
+is only the one the request sent (`DENSITY_ROUTE_SOURCE_REQUEST`, which
+an endpoint is free to ignore). When neither named a route the field is
+unset and the page carries `PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED`:
+plain vLLM in front of the 500M warns on every page until something in
+front of it routes. A route for the 2B, which has one, or with a format
+other than DocLang is `INVALID_ARGUMENT`.
 
 ## 6. Coordinator contract
 

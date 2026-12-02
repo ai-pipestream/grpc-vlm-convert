@@ -22,6 +22,7 @@
 
 #include "config.h"
 #include "fixture.h"
+#include "golden_request.h"
 #include "presets.h"
 #include "mapping/image_crop.h"
 #include "service/vlm_convert_service.h"
@@ -72,7 +73,9 @@ std::string base64_decode(const std::string& encoded) {
 //   else    → canned DocTags naming the marker
 // How the answer stopped follows the marker too: CUTOFF → "length" (cut at
 // max_tokens), FILTERED → "content_filter", else "stop". NOMODEL leaves
-// the "model" field out of the reply.
+// the "model" field out of the reply. An endpoint that picks the vision
+// route reports it: ROUTEFINE and ROUTECOARSE answer with that route,
+// ROUTEJUNK with a route that is not a boolean.
 struct FakeVlm {
     httplib::Server server;
     std::thread thread;
@@ -177,6 +180,14 @@ struct FakeVlm {
                 content =
                     "[{\"bbox\": [10, 10, 200, 40], \"category\": \"Title\", \"text\": "
                     "\"# Dots Title\"}]";
+            } else if (png.contains("DOCLANGCUT")) {
+                // A long page cut off at max_tokens: one whole element, then
+                // one that breaks off, and no closing tag.
+                content =
+                    "<doclang><heading level=\"1\"><location value=\"0\"/><location value=\"0\"/>"
+                    "<location value=\"256\"/><location value=\"51\"/>Whole Title</heading>"
+                    "<text><location value=\"0\"/><location value=\"60\"/>"
+                    "<location value=\"256\"/><location value=\"90\"/>A paragraph that br";
             } else if (png.contains("DOCLANGPAGE")) {
                 content =
                     "<doclang><default_resolution width=\"512\" height=\"512\"/>"
@@ -232,6 +243,22 @@ struct FakeVlm {
             };
             if (png.contains("NOMODEL")) {
                 reply.erase("model");
+            }
+            // vLLM names what ended a "stop" finish beside it: the stop
+            // string, a stop token id, or null for the model's own end.
+            if (png.contains("STOPSTRING")) {
+                reply["choices"][0]["stop_reason"] = "</doclang>";
+            } else if (png.contains("STOPTOKEN")) {
+                reply["choices"][0]["stop_reason"] = 100257;
+            } else if (png.contains("STOPNULL")) {
+                reply["choices"][0]["stop_reason"] = nullptr;
+            }
+            if (png.contains("ROUTEFINE")) {
+                reply["mm_processor_kwargs"] = {{"fine_route", true}};
+            } else if (png.contains("ROUTECOARSE")) {
+                reply["mm_processor_kwargs"] = {{"fine_route", false}};
+            } else if (png.contains("ROUTEJUNK")) {
+                reply["mm_processor_kwargs"] = {{"fine_route", "fine"}};
             }
             response.set_content(reply.dump(), "application/json");
         });
@@ -704,6 +731,65 @@ void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& c
                 "preset Granite Docling v2 generation settings");
     }
 
+    // A raw repo id that names a Granite Docling v2 model is that model:
+    // with no response_format of its own the request takes the typed
+    // preset's prompt, stops and budget, and the answer maps as DocLang.
+    // Read as DocTags it mapped to page-sized text and counted as converted
+    // (#44).
+    for (const auto& [repo, tokens] : {
+             std::pair{"ibm-granite/granite-docling-v2-500m", 8192},
+             std::pair{"ibm-granite/granite-docling-v2-2b", 16384},
+         }) {
+        vlmv1::ConvertOptions raw;
+        raw.set_preset(vlmv1::VLM_PRESET_RAW);
+        raw.set_preset_raw(repo);
+        Collected out = convert(channel, raw, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1 && out.raws.empty(),
+                std::string("raw ") + repo + " converts: " + out.status.error_message());
+        const docv1::Document& document = out.documents[0].document();
+        require(document.texts_size() == 2 && document.texts(0).has_title() &&
+                    document.texts(0).title().base().text() == "Granite v2 Title",
+                std::string("raw ") + repo + " maps its answer as DocLang, got " +
+                    std::to_string(document.texts_size()) + " text items");
+        // The fake's heading sits on (0,0)-(256,51) of the 512 grid.
+        const docv1::BoundingBox& box = document.texts(0).title().base().prov(0).bbox();
+        require(box.r() < 600 && box.b() < 200,
+                std::string("raw ") + repo + " keeps the model's locations, not the page");
+        const nlohmann::json body = fake->last_request();
+        require(body["model"] == repo &&
+                    body["messages"][0]["content"][0]["text"] == "<doclang>" &&
+                    body["max_tokens"] == tokens && body["stop"].is_array() &&
+                    body["stop"].size() == 2 && body["stop"][0] == "</doclang>" &&
+                    body["stop"][1] == "<|end_of_text|>" && body["temperature"] == 0.0 &&
+                    body["skip_special_tokens"] == false &&
+                    body["include_stop_str_in_output"] == true,
+                std::string("raw ") + repo + " sends the typed preset's request");
+
+        // Typed DocLang tasks are valid on it for the same reason.
+        raw.mutable_doclang()->mutable_doclang_tasks()->add_values(vlmv1::DOC_LANG_TASK_TABLE);
+        out = convert(channel, raw, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string("raw ") + repo +
+                    " takes typed doclang tasks: " + out.status.error_message());
+        require(fake->last_request()["messages"][0]["content"][0]["text"] ==
+                    "<doclang> [<table>]",
+                std::string("raw ") + repo + " builds the task prompt");
+    }
+
+    // Any other raw model keeps the DocTags defaults.
+    {
+        vlmv1::ConvertOptions other;
+        other.set_preset(vlmv1::VLM_PRESET_RAW);
+        other.set_preset_raw("ibm-granite/granite-docling-v2-500m-mirror");
+        Collected out = convert(channel, other, {page(1, "PLAIN")});
+        require(out.status.ok() && out.documents.size() == 1,
+                "another raw model converts: " + out.status.error_message());
+        const nlohmann::json body = fake->last_request();
+        require(body["messages"][0]["content"][0]["text"] == "Convert this page to DocTags." &&
+                    body["max_tokens"] == 4096 && !body.contains("stop"),
+                "a raw model that is not a v2 repository keeps the DocTags request");
+    }
+
     // Raw repo id with RESPONSE_FORMAT_DOCLANG receives the same generation settings.
     {
         vlmv1::ConvertOptions raw;
@@ -801,6 +887,279 @@ void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& c
                 "doclang tasks on non-DOCLANG format is INVALID_ARGUMENT");
     }
     require(fake->calls.load() == calls_before, "rejected doclang options never call the model");
+}
+
+// vLLM ends a generation on a request's stop string with finish_reason
+// "stop" and names the string in stop_reason; the model's own end is
+// "stop" with stop_reason null. The Granite Docling v2 presets send
+// </doclang> as a stop string, so every page ends on it (#48).
+void verify_stop_reason_names_a_matched_stop(const std::shared_ptr<grpc::Channel>& channel) {
+    vlmv1::ConvertOptions options;
+    options.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+    for (const auto& [marker, expected] : {
+             std::pair{"DOCLANGPAGE STOPSTRING", docv1::VLM_STOP_REASON_STOP_SEQUENCE},
+             std::pair{"DOCLANGPAGE STOPTOKEN", docv1::VLM_STOP_REASON_STOP_SEQUENCE},
+             std::pair{"DOCLANGPAGE STOPNULL", docv1::VLM_STOP_REASON_END_OF_SEQUENCE},
+             std::pair{"DOCLANGPAGE", docv1::VLM_STOP_REASON_END_OF_SEQUENCE},
+         }) {
+        Collected out = convert(channel, options, {page(1, marker)});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(marker) + " converts: " + out.status.error_message());
+        const docv1::GenerationSource& generation = out.documents[0].generation();
+        require(generation.finish_reason() == "stop",
+                std::string(marker) + ": the provider's spelling is kept");
+        require(generation.stop_reason() == expected,
+                std::string(marker) + ": typed stop reason is " +
+                    docv1::VlmStopReason_Name(generation.stop_reason()) + ", expected " +
+                    docv1::VlmStopReason_Name(expected));
+        require(!generation.has_truncation(),
+                std::string(marker) + ": a stop string is a finished answer");
+    }
+}
+
+// Granite Docling v2 500M reads a page on one of two vision routes, and
+// behind vLLM the request has to name it: with no mm_processor_kwargs every
+// page takes the coarse route, dense pages included. The request sends the
+// route a caller asks for, leaves it out otherwise, and every page says
+// which route it was read on or warns that nobody said (#47).
+void verify_density_route(const std::shared_ptr<grpc::Channel>& channel, FakeVlm* fake) {
+    const auto count = [](const vlmv1::PageDocument& document, vlmv1::PageWarningCode code) {
+        int found = 0;
+        for (const vlmv1::PageWarning& warning : document.warnings()) {
+            found += warning.code() == code ? 1 : 0;
+        }
+        return found;
+    };
+    const auto with_route = [](vlmv1::ConvertOptions options, vlmv1::DocLangDensityRoute route) {
+        options.mutable_doclang()->set_density_route(route);
+        return options;
+    };
+    vlmv1::ConvertOptions preset_500m;
+    preset_500m.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M);
+    vlmv1::ConvertOptions preset_2b;
+    preset_2b.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+    vlmv1::ConvertOptions raw_500m;
+    raw_500m.set_preset(vlmv1::VLM_PRESET_RAW);
+    raw_500m.set_preset_raw("ibm-granite/granite-docling-v2-500m");
+    vlmv1::ConvertOptions raw_2b;
+    raw_2b.set_preset(vlmv1::VLM_PRESET_RAW);
+    raw_2b.set_preset_raw("ibm-granite/granite-docling-v2-2b");
+    vlmv1::ConvertOptions raw_other;
+    raw_other.set_preset(vlmv1::VLM_PRESET_RAW);
+    raw_other.set_preset_raw("acme/doclang-two-route");
+    raw_other.set_response_format(vlmv1::RESPONSE_FORMAT_DOCLANG);
+
+    // No route asked for, none reported: nothing is sent, nothing is
+    // recorded, and the page says so. The default preset is the 500M.
+    for (const auto& [name, options] : {std::pair{"default preset", vlmv1::ConvertOptions()},
+                                        std::pair{"500M preset", preset_500m},
+                                        std::pair{"500M repository", raw_500m}}) {
+        Collected out = convert(channel, options, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(name) + " converts: " + out.status.error_message());
+        require(!fake->last_request().contains("mm_processor_kwargs"),
+                std::string(name) + ": no route is sent when the endpoint decides");
+        require(!out.documents[0].has_density_route(),
+                std::string(name) + ": a route nobody named is not recorded");
+        require(count(out.documents[0], vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) == 1,
+                std::string(name) + ": a route nobody named is a warning");
+    }
+    {
+        // An answer whose route is not a boolean names no route.
+        Collected out = convert(channel, preset_500m, {page(1, "DOCLANGPAGE ROUTEJUNK")});
+        require(out.status.ok() && out.documents.size() == 1 &&
+                    !out.documents[0].has_density_route() &&
+                    count(out.documents[0], vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) ==
+                        1,
+                "a route that is not a boolean is not a route");
+    }
+
+    // A route the caller asks for reaches the wire under the key vLLM hands
+    // to the model's processor, and rides the page as the request's word.
+    for (const auto& [route, fine] : {std::pair{vlmv1::DOC_LANG_DENSITY_ROUTE_FINE, true},
+                                      std::pair{vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE, false}}) {
+        for (const vlmv1::ConvertOptions& base :
+             {vlmv1::ConvertOptions(), preset_500m, raw_500m, raw_other}) {
+            Collected out = convert(channel, with_route(base, route), {page(1, "DOCLANGPAGE")});
+            const std::string name = vlmv1::DocLangDensityRoute_Name(route);
+            require(out.status.ok() && out.documents.size() == 1,
+                    name + " converts: " + out.status.error_message());
+            const nlohmann::json body = fake->last_request();
+            require(body.contains("mm_processor_kwargs") &&
+                        body["mm_processor_kwargs"] == nlohmann::json{{"fine_route", fine}},
+                    name + " is sent as mm_processor_kwargs.fine_route: " + body.dump());
+            const vlmv1::PageDocument& document = out.documents[0];
+            require(document.density_route().route() == route &&
+                        document.density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_REQUEST,
+                    name + " rides the page as the request's route");
+            require(count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) == 0 &&
+                        count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED) == 0,
+                    name + " raises no route warning");
+        }
+    }
+
+    // An endpoint that runs the router says which route it took, and its
+    // word is the one recorded.
+    for (const auto& [marker, route] :
+         {std::pair{"DOCLANGPAGE ROUTEFINE", vlmv1::DOC_LANG_DENSITY_ROUTE_FINE},
+          std::pair{"DOCLANGPAGE ROUTECOARSE", vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE}}) {
+        Collected out = convert(channel, vlmv1::ConvertOptions(), {page(1, marker)});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string(marker) + " converts: " + out.status.error_message());
+        const vlmv1::PageDocument& document = out.documents[0];
+        require(!fake->last_request().contains("mm_processor_kwargs"),
+                std::string(marker) + ": the request still names no route");
+        require(document.density_route().route() == route &&
+                    document.density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_ENDPOINT,
+                std::string(marker) + ": the endpoint's route is recorded");
+        require(count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) == 0,
+                std::string(marker) + ": a reported route is no warning");
+    }
+    {
+        // Asked for fine, read coarse: the page carries what happened and
+        // says the request was not honoured.
+        Collected out =
+            convert(channel, with_route(preset_500m, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                    {page(1, "DOCLANGPAGE ROUTECOARSE")});
+        require(out.status.ok() && out.documents.size() == 1, "a refused route still converts");
+        const vlmv1::PageDocument& document = out.documents[0];
+        require(document.density_route().route() == vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE &&
+                    document.density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_ENDPOINT,
+                "the endpoint's route wins over the one asked for");
+        require(count(document, vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED) == 1,
+                "a route the endpoint did not take is a warning");
+    }
+    {
+        // An answer that does not map keeps its route beside the raw text.
+        Collected out =
+            convert(channel, with_route(preset_500m, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                    {page(1, "RAWTEXT")});
+        require(out.raws.size() == 1 &&
+                    out.raws[0].error_code() == vlmv1::PAGE_ERROR_CODE_UNMAPPABLE_OUTPUT,
+                "prose where DocLang was asked for is a PageRaw");
+        require(out.raws[0].density_route().route() == vlmv1::DOC_LANG_DENSITY_ROUTE_FINE &&
+                    out.raws[0].density_route().source() == vlmv1::DENSITY_ROUTE_SOURCE_REQUEST,
+                "a PageRaw keeps the route its answer was read on");
+        // A page the endpoint failed has no route to report.
+        out = convert(channel, with_route(preset_500m, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                      {page(1, "REFUSE")});
+        require(out.raws.size() == 1 && !out.raws[0].has_density_route(),
+                "a failed call reports no route");
+    }
+
+    // Models with one route: nothing is sent, nothing is warned about, and
+    // asking for a route is refused before a page is read.
+    for (const vlmv1::ConvertOptions& options : {preset_2b, raw_2b}) {
+        Collected out = convert(channel, options, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1 &&
+                    !out.documents[0].has_density_route() &&
+                    count(out.documents[0], vlmv1::PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED) ==
+                        0,
+                "the 2B has one route and raises no route warning");
+        require(!fake->last_request().contains("mm_processor_kwargs"), "the 2B is sent no route");
+        const long before = fake->calls.load();
+        out = convert(channel, with_route(options, vlmv1::DOC_LANG_DENSITY_ROUTE_FINE),
+                      {page(1, "DOCLANGPAGE")});
+        require(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    out.status.error_message().contains("density_route"),
+                "a route for the 2B is INVALID_ARGUMENT: " + out.status.error_message());
+        require(fake->calls.load() == before, "a refused route sends nothing");
+    }
+    {
+        Collected out = convert(channel, doctags_options(), {page(1, "plain")});
+        require(out.status.ok() && out.documents.size() == 1 &&
+                    !out.documents[0].has_density_route() &&
+                    out.documents[0].warnings_size() == 0,
+                "a DocTags model raises no route warning");
+        out = convert(channel, with_route(doctags_options(), vlmv1::DOC_LANG_DENSITY_ROUTE_COARSE),
+                      {page(1, "plain")});
+        require(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT &&
+                    out.status.error_message().contains("RESPONSE_FORMAT_DOCLANG"),
+                "a route with a format other than DocLang is INVALID_ARGUMENT: " +
+                    out.status.error_message());
+        out = convert(channel,
+                      with_route(preset_500m, static_cast<vlmv1::DocLangDensityRoute>(7)),
+                      {page(1, "DOCLANGPAGE")});
+        require(out.status.error_code() == grpc::StatusCode::INVALID_ARGUMENT,
+                "a route outside the enum is INVALID_ARGUMENT");
+    }
+}
+
+// The golden test's first message, as golden_request.h builds it from
+// GRPC_VLM_TEST_PRESET and GRPC_VLM_TEST_PRESET_RAW, sent to the fake: what
+// a real endpoint is asked for each preset is pinned here (#43).
+void verify_golden_request(const std::shared_ptr<grpc::Channel>& channel, FakeVlm* fake) {
+    struct Sent {
+        grpc::Status status;
+        int documents = 0;
+        int raws = 0;
+    };
+    auto send = [&](const vlmv1::ConvertPagesRequest& first, const std::string& marker) {
+        auto stub = vlmv1::VlmConvertService::NewStub(channel);
+        grpc::ClientContext context;
+        auto stream = stub->ConvertPages(&context);
+        stream->Write(first);
+        vlmv1::ConvertPagesRequest request;
+        *request.mutable_page_image() = page(1, marker);
+        stream->Write(request);
+        stream->WritesDone();
+        Sent sent;
+        vlmv1::ConvertPagesResponse event;
+        while (stream->Read(&event)) {
+            sent.documents += event.has_page_document() ? 1 : 0;
+            sent.raws += event.has_page_raw() ? 1 : 0;
+        }
+        sent.status = stream->Finish();
+        return sent;
+    };
+    vlmv1::ConvertPagesRequest first;
+    std::string error;
+
+    // No variable set: the documented invocation. The message still carries
+    // options, so the stream runs, on the server's default preset.
+    require(golden_first_message(nullptr, nullptr, &first, &error) && first.has_options(),
+            "golden: the first message always carries options");
+    Sent sent = send(first, "DOCLANGPAGE");
+    require(sent.status.ok() && sent.documents == 1 && sent.raws == 0,
+            "golden: the default invocation converts its page: " + sent.status.error_message());
+    nlohmann::json body = fake->last_request();
+    require(body["model"] == "ibm-granite/granite-docling-v2-500m" &&
+                body["messages"][0]["content"][0]["text"] == "<doclang>" &&
+                body["max_tokens"] == 8192,
+            "golden: no preset named is the server's default preset on the wire");
+
+    // The 2B by name gets its own budget, not the default preset's.
+    require(golden_first_message("granite-docling-v2-2b", nullptr, &first, &error),
+            "golden: granite-docling-v2-2b is a preset name: " + error);
+    sent = send(first, "DOCLANGPAGE");
+    require(sent.status.ok() && sent.documents == 1,
+            "golden: the 2B preset converts: " + sent.status.error_message());
+    body = fake->last_request();
+    require(body["model"] == "ibm-granite/granite-docling-v2-2b" &&
+                body["messages"][0]["content"][0]["text"] == "<doclang>" &&
+                body["max_tokens"] == 16384 && body["stop"][0] == "</doclang>" &&
+                body["temperature"] == 0.0,
+            "golden: the 2B preset sends its own prompt, stops and 16384 tokens");
+
+    // A DocTags preset stays a DocTags request whatever the default is, and
+    // preset_raw swaps only the served model name.
+    require(golden_first_message("granite-docling", "served/granite-258m", &first, &error),
+            "golden: granite-docling is a preset name: " + error);
+    sent = send(first, "PLAIN");
+    require(sent.status.ok() && sent.documents == 1,
+            "golden: the DocTags preset converts: " + sent.status.error_message());
+    body = fake->last_request();
+    require(body["model"] == "served/granite-258m" &&
+                body["messages"][0]["content"][0]["text"] == "Convert this page to DocTags." &&
+                body["max_tokens"] == 8192 && body["stop"][0] == "</doctag>" &&
+                !body.contains("skip_special_tokens"),
+            "golden: the DocTags preset keeps its own request under another model name");
+
+    // An unknown name is refused before anything is sent, with the names
+    // that exist.
+    require(!golden_first_message("granite-docling-v3", nullptr, &first, &error) &&
+                error.contains("granite-docling-v3") && error.contains("granite-docling-v2-2b"),
+            "golden: an unknown preset name is an error that lists the known ones: " + error);
 }
 
 // Alternate readings: one JSON key out, hypotheses back on the fragment's
@@ -961,6 +1320,40 @@ void verify_truncated_generation(const std::shared_ptr<grpc::Channel>& channel) 
     Collected whole = convert(channel, options, {page(1, "PAGE1"), page(2, "PAGE2")});
     require(whole.status.ok() && whole.complete.pages_truncated() == 0,
             "a stream of whole answers counts no truncated page");
+}
+
+// A DocLang answer cut off at max_tokens has no closing tag. It is still a
+// page: the elements that finished and the part of the last one that
+// arrived, with the cut said twice, once for the answer and once for the
+// item it landed in (#53). It used to be a PageRaw with nothing mapped.
+void verify_cut_doclang_answer_still_maps(const std::shared_ptr<grpc::Channel>& channel) {
+    vlmv1::ConvertOptions options;
+    options.set_preset(vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B);
+    Collected out = convert(channel, options, {page(1, "DOCLANGCUT-CUTOFF")});
+    require(out.status.ok(), "a cut DocLang answer ends the stream OK: " +
+                                 out.status.error_message());
+    require(out.documents.size() == 1 && out.raws.empty(),
+            "a cut DocLang answer is a PageDocument, not a PageRaw" +
+                (out.raws.empty() ? std::string() : ": " + out.raws[0].error()));
+    const vlmv1::PageDocument& document = out.documents[0];
+    require(document.document().texts_size() == 2 &&
+                document.document().texts(0).has_title() &&
+                document.document().texts(1).text().base().text() == "A paragraph that br",
+            "the whole element and the words of the cut one are kept");
+    bool generation_cut = false;
+    std::string incomplete_ref = "none";
+    for (const vlmv1::PageWarning& warning : document.warnings()) {
+        generation_cut |= warning.code() == vlmv1::PAGE_WARNING_CODE_GENERATION_TRUNCATED;
+        if (warning.code() == vlmv1::PAGE_WARNING_CODE_ELEMENT_INCOMPLETE) {
+            incomplete_ref = warning.ref();
+        }
+    }
+    require(generation_cut, "the page says its answer was cut off");
+    require(incomplete_ref == "#/texts/1",
+            "the page names the item the cut landed in, got " + incomplete_ref);
+    require(out.complete.pages_ok() == 1 && out.complete.pages_failed() == 0 &&
+                out.complete.pages_truncated() == 1,
+            "the trailer counts a converted, truncated page");
 }
 
 // GenerationSource.model is the model that answered. An endpoint that does
@@ -1666,6 +2059,10 @@ int main() {
         verify_response_format_raw(server.channel, &fake);
         verify_stop_and_max_tokens(server.channel, &fake);
         verify_granite_v2_and_doclang_tasks(server.channel, &fake);
+        verify_stop_reason_names_a_matched_stop(server.channel);
+        verify_density_route(server.channel, &fake);
+        verify_cut_doclang_answer_still_maps(server.channel);
+        verify_golden_request(server.channel, &fake);
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);
         verify_truncated_generation(server.channel);

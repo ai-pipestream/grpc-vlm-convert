@@ -567,6 +567,462 @@ void verify_doclang() {
             "doclang: whitespace-only level-2 heading keeps section_header and box");
 }
 
+// A layout-only answer (tasks with <layout> and without <ocr>) locates a
+// caption and gives it no text. The region and the link to its picture or
+// table are still content (#45); 500M on an Arc B70, 2026-12-01.
+void verify_doclang_located_captions_without_text() {
+    const std::string layout_only =
+        "<doclang><picture><location value=\"60\"/><location value=\"60\"/>"
+        "<location value=\"300\"/><location value=\"200\"/><caption>"
+        "<location value=\"60\"/><location value=\"205\"/><location value=\"300\"/>"
+        "<location value=\"215\"/></caption></picture><table><location value=\"60\"/>"
+        "<location value=\"240\"/><location value=\"300\"/><location value=\"300\"/>"
+        "<caption><location value=\"60\"/><location value=\"305\"/>"
+        "<location value=\"300\"/><location value=\"315\"/></caption>"
+        "<fcel/>a<fcel/>b<nl/></table></doclang>";
+    std::vector<vlmv1::PageWarning> warnings;
+    docv1::Document doc;
+    std::string error;
+    require(vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG, layout_only,
+                                       page_context(1240, 1754), &doc, &error, &warnings),
+            "doclang: layout-only captions map: " + error);
+    require(doc.pictures_size() == 1 && doc.tables_size() == 1,
+            "doclang: the picture and the table are there");
+    require(doc.texts_size() == 2,
+            "doclang: two located captions are kept, got " + std::to_string(doc.texts_size()));
+    for (int i = 0; i < doc.texts_size(); i++) {
+        const docv1::TextItemBase& caption = base(doc.texts(i));
+        require(caption.label() == docv1::DOC_ITEM_LABEL_CAPTION && caption.text().empty(),
+                "doclang: a caption with no text is a CAPTION item with empty text");
+        require(caption.prov_size() == 1 && caption.prov(0).bbox().r() < 1240 - 1 &&
+                    caption.prov(0).bbox().b() < 1754 - 1,
+                "doclang: the caption keeps its own box, not the page");
+    }
+    // 512 grid on a 1240x1754 page: x 60 -> 145.31, y 205 -> 702.29.
+    require(near(base(doc.texts(0)).prov(0).bbox().l(), 60 * 1240.0 / 512) &&
+                near(base(doc.texts(0)).prov(0).bbox().t(), 205 * 1754.0 / 512),
+            "doclang: the picture caption's box is the model's");
+    require(doc.pictures(0).captions_size() == 1 && doc.tables(0).captions_size() == 1,
+            "doclang: each located caption is linked to its owner");
+    require(doc.tables(0).data().num_rows() == 1 && doc.tables(0).data().num_cols() == 2,
+            "doclang: the table keeps its cells");
+    require(warnings.empty(), "doclang: nothing was lost, so nothing is warned about");
+
+    // A caption with neither text nor a location says nothing and stays out.
+    const docv1::Document bare = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><picture><location value=\"60\"/><location value=\"60\"/>"
+        "<location value=\"300\"/><location value=\"200\"/><caption></caption></picture>"
+        "</doclang>");
+    require(bare.texts_size() == 0 && bare.pictures(0).captions_size() == 0,
+            "doclang: an empty caption with no location is not an item");
+
+    // Float-group satellites: a located <text> (extra caption) and
+    // <footnote> with no text are kept the same way.
+    const docv1::Document group = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><group><picture><location value=\"60\"/><location value=\"60\"/>"
+        "<location value=\"300\"/><location value=\"200\"/></picture>"
+        "<text><location value=\"60\"/><location value=\"205\"/><location value=\"300\"/>"
+        "<location value=\"215\"/></text><footnote><location value=\"60\"/>"
+        "<location value=\"220\"/><location value=\"300\"/><location value=\"230\"/>"
+        "</footnote></group></doclang>");
+    require(group.pictures_size() == 1 && group.pictures(0).captions_size() == 1 &&
+                group.pictures(0).footnotes_size() == 1,
+            "doclang: located satellites with no text stay linked (captions " +
+                std::to_string(group.pictures(0).captions_size()) + ", footnotes " +
+                std::to_string(group.pictures(0).footnotes_size()) + ")");
+}
+
+// Inline runs of a located element have no location of their own. They
+// lie inside their host's region and must not claim the page (#46); both
+// models, 2026-12-01.
+void verify_doclang_inline_runs_keep_the_host_box() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const docv1::Document doc = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"45\"/><location value=\"210\"/>"
+        "<location value=\"246\"/><location value=\"231\"/>where "
+        "<formula>\\theta_{fus}</formula> are trainable.</text></doclang>",
+        page);
+    require(doc.texts_size() == 4,
+            "doclang: host and three inline runs, got " + std::to_string(doc.texts_size()));
+    const docv1::BoundingBox& host = base(doc.texts(0)).prov(0).bbox();
+    require(near(host.l(), 45 * 1240.0 / 512) && near(host.t(), 210 * 1754.0 / 512) &&
+                near(host.r(), 246 * 1240.0 / 512) && near(host.b(), 231 * 1754.0 / 512),
+            "doclang: the host keeps the model's box");
+    require(doc.texts(2).has_formula() && base(doc.texts(2)).text() == "\\theta_{fus}",
+            "doclang: the inline formula is a FORMULA item");
+    for (int i = 1; i < doc.texts_size(); i++) {
+        const docv1::BoundingBox& box = base(doc.texts(i)).prov(0).bbox();
+        require(near(box.l(), host.l()) && near(box.t(), host.t()) && near(box.r(), host.r()) &&
+                    near(box.b(), host.b()),
+                "doclang: inline run " + std::to_string(i) +
+                    " carries its host's box, not the page (l=" + std::to_string(box.l()) +
+                    " r=" + std::to_string(box.r()) + ")");
+    }
+
+    // Formatting runs and a located list item's inline content, the same.
+    const docv1::Document styled = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"10\"/><location value=\"10\"/>"
+        "<location value=\"100\"/><location value=\"20\"/>plain <bold>strong</bold> tail"
+        "</text><list><ldiv/><location value=\"10\"/><location value=\"30\"/>"
+        "<location value=\"100\"/><location value=\"40\"/>item "
+        "<italic>slanted</italic> end</list></doclang>",
+        page);
+    for (const char* run : {"plain", "strong", "tail"}) {
+        const docv1::TextItemBase* item = find_text(styled, run);
+        require(item != nullptr && item->prov_size() == 1 &&
+                    near(item->prov(0).bbox().r(), 100 * 1240.0 / 512) &&
+                    near(item->prov(0).bbox().b(), 20 * 1754.0 / 512),
+                std::string("doclang: run \"") + run + "\" sits in its text's box");
+    }
+    for (const char* run : {"slanted", "end"}) {
+        const docv1::TextItemBase* item = find_text(styled, run);
+        require(item != nullptr && item->prov_size() == 1 &&
+                    near(item->prov(0).bbox().t(), 30 * 1754.0 / 512) &&
+                    near(item->prov(0).bbox().b(), 40 * 1754.0 / 512),
+                std::string("doclang: run \"") + run + "\" sits in its list item's box");
+    }
+
+    // With no location anywhere the page is all there is to say.
+    const docv1::Document unlocated = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text>where <formula>x</formula> holds.</text></doclang>", page);
+    const docv1::TextItemBase* where = find_text(unlocated, "where");
+    require(where != nullptr && near(where->prov(0).bbox().r(), 1240) &&
+                near(where->prov(0).bbox().b(), 1754),
+            "doclang: an answer with no locations keeps the full-page box");
+}
+
+// <rtl> marks a right-to-left run (Arabic, Hebrew). It wraps text the way a
+// formatting tag does, and the text inside it is the page's content: a list
+// item whose words sit in <rtl>, or a run of it between other runs, used to
+// come out empty.
+void verify_doclang_rtl_text_is_kept() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const auto all_text = [](const docv1::Document& doc) {
+        std::string joined;
+        for (const auto& item : doc.texts()) {
+            joined += base(item).text() + "|";
+        }
+        return joined;
+    };
+
+    // List items: all of the item in <rtl>, <rtl> beside plain text, and
+    // formatting inside <rtl>.
+    const docv1::Document list = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><list><ldiv/><location value=\"10\"/><location value=\"30\"/>"
+        "<location value=\"100\"/><location value=\"40\"/><rtl>\u0643\u0644\u0645\u0629 "
+        "\u0623\u0648\u0644\u0649</rtl>"
+        "<ldiv/><rtl>\u0643\u0644\u0645\u0629 \u062b\u0627\u0646\u064a\u0629</rtl> 2024"
+        "<ldiv/><rtl>\u0628\u062f\u0627\u064a\u0629 <bold>\u0639\u0631\u064a\u0636</bold>"
+        "</rtl></list></doclang>",
+        page);
+    int items = 0;
+    for (const auto& item : list.texts()) {
+        items += item.has_list_item() ? 1 : 0;
+    }
+    require(items == 3, "doclang: three list items, got " + std::to_string(items));
+    for (const char* words :
+         {"\u0643\u0644\u0645\u0629 \u0623\u0648\u0644\u0649",
+          "\u0643\u0644\u0645\u0629 \u062b\u0627\u0646\u064a\u0629", "2024",
+          "\u0628\u062f\u0627\u064a\u0629", "\u0639\u0631\u064a\u0636"}) {
+        require(find_text(list, words) != nullptr,
+                std::string("doclang: list item text in <rtl> is kept: \"") + words +
+                    "\" missing from " + all_text(list));
+    }
+    const docv1::TextItemBase* first = find_text(list, "\u0623\u0648\u0644\u0649");
+    require(first != nullptr && first->prov_size() == 1 &&
+                near(first->prov(0).bbox().t(), 30 * 1754.0 / 512),
+            "doclang: an <rtl> list item keeps its box");
+    require(list.texts(0).has_list_item() &&
+                base(list.texts(0)).text() ==
+                    "\u0643\u0644\u0645\u0629 \u0623\u0648\u0644\u0649",
+            "doclang: an item that is one <rtl> run is a list item with that text, got \"" +
+                base(list.texts(0)).text() + "\"");
+    const docv1::TextItemBase* bold = find_text(list, "\u0639\u0631\u064a\u0636");
+    require(bold != nullptr && bold->formatting().bold(),
+            "doclang: formatting inside <rtl> is kept");
+
+    // A run of <rtl> between other runs of a text, a caption and a heading.
+    const docv1::Document mixed = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"10\"/><location value=\"10\"/>"
+        "<location value=\"100\"/><location value=\"20\"/>before "
+        "<rtl>\u0648\u0633\u0637</rtl> after</text>"
+        "<picture><location value=\"10\"/><location value=\"50\"/><location value=\"100\"/>"
+        "<location value=\"90\"/><caption>Fig 1 <rtl>\u0634\u0643\u0644</rtl> end"
+        "</caption></picture>"
+        "<rtl>\u0641\u0642\u0631\u0629 \u0645\u0633\u062a\u0642\u0644\u0629</rtl>"
+        "</doclang>",
+        page);
+    for (const char* words :
+         {"before", "\u0648\u0633\u0637", "after", "Fig 1", "\u0634\u0643\u0644", "end",
+          "\u0641\u0642\u0631\u0629 \u0645\u0633\u062a\u0642\u0644\u0629"}) {
+        require(find_text(mixed, words) != nullptr,
+                std::string("doclang: <rtl> run is kept: \"") + words + "\" missing from " +
+                    all_text(mixed));
+    }
+    require(all_text(mixed).find("rtl") == std::string::npos &&
+                all_text(list).find("rtl") == std::string::npos,
+            "doclang: the <rtl> tag itself never reaches the text");
+}
+
+// The model sometimes closes a block with the wrong tag: a <text> ended by
+// </heading>. A closing tag that matches nothing open used to be dropped,
+// which left the <text> open to the end of the answer with every later
+// element nested inside it as an inline child.
+void verify_doclang_block_closed_by_the_wrong_tag() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const docv1::Document doc = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"51\"/><location value=\"314\"/>"
+        "<location value=\"96\"/><location value=\"323\"/>aaa bbb</heading>"
+        "<heading level=\"2\"><location value=\"51\"/><location value=\"324\"/>"
+        "<location value=\"65\"/><location value=\"327\"/>ccc ddd</heading>"
+        "<text><location value=\"51\"/><location value=\"332\"/><location value=\"84\"/>"
+        "<location value=\"335\"/>eee fff</text></doclang>",
+        page);
+    require(doc.texts_size() == 3 && doc.groups_size() == 0,
+            "doclang: three sibling items and no inline group, got " +
+                std::to_string(doc.texts_size()) + " texts and " +
+                std::to_string(doc.groups_size()) + " groups");
+    require(base(doc.texts(0)).text() == "aaa bbb" && doc.texts(1).has_section_header() &&
+                base(doc.texts(1)).text() == "ccc ddd" && base(doc.texts(2)).text() == "eee fff",
+            "doclang: each element keeps its own text and label");
+    require(doc.body().children_size() == 3,
+            "doclang: all three sit on the page, not inside the first, got " +
+                std::to_string(doc.body().children_size()));
+    require(near(base(doc.texts(2)).prov(0).bbox().t(), 332 * 1754.0 / 512),
+            "doclang: the later elements keep their own boxes");
+
+    // A stray inline closer is still dropped, and so is a block closer
+    // where no text block is open: neither ends anything.
+    const docv1::Document stray = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text>one</bold> two</text><list><ldiv/>first</text><ldiv/>second</list>"
+        "</doclang>",
+        page);
+    require(find_text(stray, "one two") != nullptr || (find_text(stray, "one") != nullptr &&
+                                                       find_text(stray, "two") != nullptr),
+            "doclang: a stray inline closer does not cut its text short");
+    int items = 0;
+    for (const auto& item : stray.texts()) {
+        items += item.has_list_item() ? 1 : 0;
+    }
+    require(items == 2 && find_text(stray, "first") != nullptr &&
+                find_text(stray, "second") != nullptr,
+            "doclang: a stray block closer inside a list ends nothing");
+}
+
+// The model sometimes writes a whole <rtl> element inside a CDATA section,
+// where it is character data: the caption read "<rtl>words</rtl>". Such a
+// run is the right-to-left run it spells; any other CDATA stays literal.
+void verify_doclang_rtl_inside_cdata() {
+    const docv1::Document doc = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><table><location value=\"63\"/><location value=\"181\"/>"
+        "<location value=\"449\"/><location value=\"298\"/><caption>"
+        "<location value=\"130\"/><location value=\"168\"/><location value=\"382\"/>"
+        "<location value=\"176\"/><![CDATA[<rtl>\u0646\u0635 \u0642\u0635\u064a\u0631</rtl>]]>"
+        "</caption><ched/>aaa<ched/>bbb<nl/><fcel/>ccc<fcel/><![CDATA[aaa & bbb]]><nl/>"
+        "<fcel/><![CDATA[x <rtl> y]]><fcel/><![CDATA[a <b> c]]><nl/></table>"
+        "<text><![CDATA[lead <rtl>\u0648\u0633\u0637</rtl> & tail]]></text></doclang>",
+        page_context(1240, 1754));
+    require(doc.tables_size() == 1 && doc.tables(0).captions_size() == 1,
+            "doclang: the table keeps its caption");
+    const docv1::TextItemBase* caption = find_text(doc, "\u0646\u0635 \u0642\u0635\u064a\u0631");
+    require(caption != nullptr && caption->text() == "\u0646\u0635 \u0642\u0635\u064a\u0631",
+            "doclang: an <rtl> element inside CDATA is its words, got \"" +
+                (caption != nullptr ? caption->text() : std::string("nothing")) + "\"");
+    const docv1::TableData& data = doc.tables(0).data();
+    require(cell_at(data, 1, 1) != nullptr && cell_at(data, 1, 1)->text() == "aaa & bbb",
+            "doclang: CDATA with an ampersand stays literal");
+    require(cell_at(data, 2, 0) != nullptr && cell_at(data, 2, 0)->text() == "x <rtl> y" &&
+                cell_at(data, 2, 1) != nullptr && cell_at(data, 2, 1)->text() == "a <b> c",
+            "doclang: CDATA that is not a whole <rtl> run stays literal");
+    for (const char* words : {"lead", "\u0648\u0633\u0637", "& tail"}) {
+        require(find_text(doc, words) != nullptr,
+                std::string("doclang: a CDATA run around <rtl> keeps \"") + words + "\"");
+    }
+    for (const auto& item : doc.texts()) {
+        require(base(item).text().find("rtl>") == std::string::npos,
+                "doclang: no <rtl> tag is left in \"" + base(item).text() + "\"");
+    }
+}
+
+// An answer cut off at max_tokens never writes </doclang>, and the page it
+// was cut on is a long one. Docling reads no fragment from it; this mapper
+// used to follow and return the page as raw text. What arrived is mapped:
+// whole elements as they are, the one the cut landed in from what came of
+// it, and that one is named.
+void verify_doclang_answer_without_closing_tag() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const auto map = [&](const std::string& answer, docv1::Document* doc,
+                         std::vector<vlmv1::PageWarning>* warnings) {
+        std::string error;
+        const bool ok = vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG, answer, page,
+                                                   doc, &error, warnings);
+        return std::pair{ok, error};
+    };
+    const auto incomplete = [](const std::vector<vlmv1::PageWarning>& warnings) {
+        std::vector<std::string> refs;
+        for (const vlmv1::PageWarning& warning : warnings) {
+            if (warning.code() == vlmv1::PAGE_WARNING_CODE_ELEMENT_INCOMPLETE) {
+                refs.push_back(warning.ref());
+            }
+        }
+        return refs;
+    };
+    const std::string head =
+        "<doclang><default_resolution width=\"512\" height=\"512\"/>"
+        "<heading level=\"1\"><location value=\"10\"/><location value=\"10\"/>"
+        "<location value=\"200\"/><location value=\"30\"/>Whole heading</heading>"
+        "<text><location value=\"10\"/><location value=\"40\"/><location value=\"200\"/>"
+        "<location value=\"60\"/>Whole paragraph.</text>";
+
+    {
+        // The endpoint stripped the stop string: every element is whole.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        const auto [ok, error] = map(head, &doc, &warnings);
+        require(ok, "doclang: an answer missing only </doclang> maps: " + error);
+        require(doc.texts_size() == 2 && find_text(doc, "Whole paragraph.") != nullptr,
+                "doclang: both whole elements are kept");
+        require(warnings.empty(), "doclang: whole elements raise no warning");
+    }
+    {
+        // Cut in the middle of a paragraph.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        const auto [ok, error] =
+            map(head + "<text><location value=\"10\"/><location value=\"70\"/>"
+                       "<location value=\"200\"/><location value=\"90\"/>Cut off in the mid",
+                &doc, &warnings);
+        require(ok, "doclang: an answer cut inside a text maps: " + error);
+        require(doc.texts_size() == 3 && find_text(doc, "Cut off in the mid") != nullptr,
+                "doclang: the cut paragraph keeps the words that arrived");
+        require(incomplete(warnings) == std::vector<std::string>{"#/texts/2"},
+                "doclang: the cut paragraph is named as incomplete");
+    }
+    {
+        // Cut in the middle of a table: the rows that came are its rows.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        const auto [ok, error] =
+            map(head + "<table><location value=\"10\"/><location value=\"100\"/>"
+                       "<location value=\"400\"/><location value=\"300\"/>"
+                       "<ched/>A<ched/>B<nl/><fcel/>1<fcel/>2<nl/><fcel/>3<fcel/>",
+                &doc, &warnings);
+        require(ok, "doclang: an answer cut inside a table maps: " + error);
+        require(doc.tables_size() == 1 && doc.tables(0).data().num_rows() >= 2 &&
+                    cell_at(doc.tables(0).data(), 1, 1) != nullptr &&
+                    cell_at(doc.tables(0).data(), 1, 1)->text() == "2",
+                "doclang: the cut table keeps the rows that arrived, got " +
+                    std::to_string(doc.tables_size() == 1 ? doc.tables(0).data().num_rows() : -1));
+        require(doc.texts_size() == 2, "doclang: the elements before the table are whole");
+        require(incomplete(warnings) == std::vector<std::string>{"#/tables/0"},
+                "doclang: the cut table is named as incomplete");
+    }
+    {
+        // Cut in the middle of a tag: the half-written tag is not text.
+        for (const char* tail :
+             {"<text><location value=\"10\"/><location value=\"7", "<text>Words then </te",
+              "<tex"}) {
+            docv1::Document doc;
+            std::vector<vlmv1::PageWarning> warnings;
+            const auto [ok, error] = map(head + tail, &doc, &warnings);
+            require(ok, std::string("doclang: an answer cut inside a tag maps: ") + error);
+            for (const auto& item : doc.texts()) {
+                require(base(item).text().find('<') == std::string::npos &&
+                            base(item).text().find("value=") == std::string::npos,
+                        std::string("doclang: a half-written tag never reaches the text: \"") +
+                            base(item).text() + "\"");
+            }
+            require(find_text(doc, "Whole paragraph.") != nullptr,
+                    "doclang: the whole elements before a cut tag are kept");
+        }
+    }
+    {
+        // Nothing to salvage is still not a page.
+        docv1::Document doc;
+        std::vector<vlmv1::PageWarning> warnings;
+        require(!map("I cannot read this page.", &doc, &warnings).first,
+                "doclang: prose with no <doclang> is not a fragment");
+        docv1::Document prose;
+        require(!map("<doclang> is the format I was asked for, but", &prose, &warnings).first,
+                "doclang: prose after an opening tag builds no item and is not a page");
+    }
+}
+
+// The 2B, asked for table, formula and layout together, returns a table's
+// region and caption and no cells. The TableItem stays; the page must say
+// its content is missing (#49); RTX 4080 through vLLM, 2026-12-01.
+void verify_doclang_table_without_cells_is_reported() {
+    const std::string tables_without_cells =
+        "<doclang><table><location value=\"81\"/><location value=\"43\"/>"
+        "<location value=\"430\"/><location value=\"77\"/><caption><location value=\"60\"/>"
+        "<location value=\"84\"/><location value=\"451\"/><location value=\"104\"/>"
+        "Table 3: (caption text cut)</caption></table><table><location value=\"81\"/>"
+        "<location value=\"113\"/><location value=\"430\"/><location value=\"138\"/>"
+        "<caption><location value=\"60\"/><location value=\"144\"/>"
+        "<location value=\"452\"/><location value=\"172\"/>Table 4: (caption text cut)"
+        "</caption></table><table><location value=\"110\"/><location value=\"179\"/>"
+        "<location value=\"401\"/><location value=\"201\"/><caption>"
+        "<location value=\"60\"/><location value=\"207\"/><location value=\"452\"/>"
+        "<location value=\"228\"/>Table 5: (caption text cut)</caption></table></doclang>";
+    std::vector<vlmv1::PageWarning> warnings;
+    docv1::Document doc;
+    std::string error;
+    require(vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG, tables_without_cells,
+                                       page_context(1240, 1754), &doc, &error, &warnings),
+            "doclang: tables without cells map: " + error);
+    require(doc.tables_size() == 3, "doclang: the three located tables stay");
+    require(warnings.size() == 3,
+            "doclang: each table without cells is reported, got " +
+                std::to_string(warnings.size()) + " warnings");
+    for (int i = 0; i < 3; i++) {
+        const docv1::TableItem& table = doc.tables(i);
+        require(table.data().num_rows() == 0 && table.data().table_cells_size() == 0 &&
+                    table.captions_size() == 1 && table.prov_size() == 1 &&
+                    table.prov(0).bbox().r() < 1240 - 1,
+                "doclang: the table keeps its box and caption and has no cells");
+        require(warnings[i].code() == vlmv1::PAGE_WARNING_CODE_TABLE_CELLS_MISSING &&
+                    warnings[i].ref() == "#/tables/" + std::to_string(i) &&
+                    warnings[i].message().find("no cells") != std::string::npos,
+                "doclang: the warning names the table: " + warnings[i].ref() + " " +
+                    warnings[i].message());
+    }
+
+    // A table that came back with cells raises nothing.
+    warnings.clear();
+    docv1::Document filled;
+    require(vlm::mapping::map_response(
+                vlmv1::RESPONSE_FORMAT_DOCLANG,
+                "<doclang><table><location value=\"81\"/><location value=\"43\"/>"
+                "<location value=\"430\"/><location value=\"77\"/><fcel/>a<fcel/>b<nl/>"
+                "</table></doclang>",
+                page_context(1240, 1754), &filled, &error, &warnings) &&
+                filled.tables(0).data().table_cells_size() == 2 && warnings.empty(),
+            "doclang: a table with cells is not warned about");
+
+    // A table element with neither a location nor cells still yields the
+    // item, and the same warning without a region.
+    warnings.clear();
+    docv1::Document unlocated;
+    require(vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG,
+                                       "<doclang><table></table></doclang>",
+                                       page_context(1240, 1754), &unlocated, &error, &warnings),
+            "doclang: an empty table element maps: " + error);
+    require(unlocated.tables_size() == 1 && warnings.size() == 1 &&
+                warnings[0].code() == vlmv1::PAGE_WARNING_CODE_TABLE_CELLS_MISSING &&
+                warnings[0].message().find("no region") != std::string::npos,
+            "doclang: an empty unlocated table is reported too");
+}
+
 void verify_mineru2_unsupported() {
     docv1::Document doc;
     std::string error;
@@ -610,6 +1066,13 @@ int main() {
         verify_nemotron_parse_v3_5();
         verify_dropped_content_is_reported();
         verify_doclang();
+        verify_doclang_located_captions_without_text();
+        verify_doclang_inline_runs_keep_the_host_box();
+        verify_doclang_table_without_cells_is_reported();
+        verify_doclang_rtl_text_is_kept();
+        verify_doclang_rtl_inside_cdata();
+        verify_doclang_block_closed_by_the_wrong_tag();
+        verify_doclang_answer_without_closing_tag();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());

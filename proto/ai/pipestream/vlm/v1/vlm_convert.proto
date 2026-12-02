@@ -77,8 +77,12 @@ message ConvertOptions {
   string preset_raw = 2;
 
   // Response format the mapper should expect. Unspecified means the
-  // preset's default (DocTags for SmolDocling / Granite-Docling, markdown
-  // otherwise).
+  // preset's default (DocTags for SmolDocling / Granite-Docling, DocLang
+  // for Granite Docling v2, markdown otherwise). With VLM_PRESET_RAW it
+  // means DocTags, except when preset_raw is a Granite Docling v2
+  // repository (ibm-granite/granite-docling-v2-500m or -2b): that model
+  // answers DocLang however it is named, so the request takes the typed
+  // preset's prompt, format, stop strings and token budget.
   ResponseFormat response_format = 3;
 
   // Prompt override. Empty means the preset's default prompt.
@@ -136,7 +140,8 @@ message ConvertOptions {
   // set without doclang_tasks, converts the full page ("<doclang>"). Setting
   // doclang_tasks with any response format other than RESPONSE_FORMAT_DOCLANG,
   // or setting an empty doclang_tasks wrapper, fails INVALID_ARGUMENT before
-  // any page is read.
+  // any page is read. Its density_route names the vision route a Granite
+  // Docling v2 500M page is read on.
   DocLangOptions doclang = 12;
 }
 
@@ -145,6 +150,58 @@ message DocLangOptions {
   // Tasks to extract on each page. Omit this field for None (full-page
   // conversion).
   DocLangTaskSelection doclang_tasks = 1;
+
+  // The vision route every page of this stream is read on, for a model
+  // with two of them (Granite Docling v2 500M). Not a docling option.
+  // Unspecified, the default, leaves the choice to the endpoint: the
+  // request names no route, and an endpoint that runs the model's density
+  // router picks one per page. Coarse or fine is sent with every page as
+  // the request's "mm_processor_kwargs": {"fine_route": false or true},
+  // for a caller that knows its pages or runs the router itself. This
+  // server never runs the router: it loads no weights.
+  //
+  // Setting a route with a response format other than
+  // RESPONSE_FORMAT_DOCLANG, or for Granite Docling v2 2B (which has one
+  // route), fails INVALID_ARGUMENT before any page is read. vLLM takes the
+  // field only when started with --trust-request-mm-kwargs. Each page says
+  // which route it was read on in its density_route.
+  DocLangDensityRoute density_route = 2;
+}
+
+// The two vision routes of Granite Docling v2 500M. Its density router
+// scores a page and reads a dense one (small print, formulas, two columns)
+// on the fine route.
+enum DocLangDensityRoute {
+  // In a request: the endpoint decides. Never reported for a page.
+  DOC_LANG_DENSITY_ROUTE_UNSPECIFIED = 0;
+  // 64 image tokens per tile.
+  DOC_LANG_DENSITY_ROUTE_COARSE = 1;
+  // 256 image tokens per tile: four times the prompt tokens of coarse.
+  DOC_LANG_DENSITY_ROUTE_FINE = 2;
+}
+
+// The vision route one page was read on, and who says so.
+message DensityRouteUsed {
+  // The route. Never DOC_LANG_DENSITY_ROUTE_UNSPECIFIED: a page whose
+  // route is not known carries no DensityRouteUsed at all.
+  DocLangDensityRoute route = 1;
+  // Where the route comes from.
+  DensityRouteSource source = 2;
+}
+
+// Who named the route in a DensityRouteUsed.
+enum DensityRouteSource {
+  // Not set. Never emitted by the server.
+  DENSITY_ROUTE_SOURCE_UNSPECIFIED = 0;
+  // The request asked for it (DocLangOptions.density_route) and the
+  // endpoint did not say what it did: the route is the one sent, which an
+  // endpoint is free to ignore.
+  DENSITY_ROUTE_SOURCE_REQUEST = 1;
+  // The endpoint reported it in its answer, as a top-level
+  // "mm_processor_kwargs": {"fine_route": true or false}. This is the
+  // route the page was read on, whether the endpoint's router picked it
+  // or the request asked for it.
+  DENSITY_ROUTE_SOURCE_ENDPOINT = 2;
 }
 
 // Task list wrapper distinguishing None (absent on DocLangOptions) from an
@@ -294,7 +351,9 @@ enum ResponseFormat {
   RESPONSE_FORMAT_PLAINTEXT = 5;
   // docling "doclang": the DocLang XML vocabulary (docling-core's
   // DocLangDocDeserializer). The first <doclang>...</doclang> fragment is
-  // read; <location> quartets become per-item boxes.
+  // read; <location> quartets become per-item boxes. An answer whose
+  // </doclang> never came (cut off at max_tokens, or the endpoint stripped
+  // the stop string) is read to its end, which docling does not do.
   RESPONSE_FORMAT_DOCLANG = 6;
   // docling "deepseekocr_markdown": DeepSeek-OCR grounding output,
   // <|ref|>label<|/ref|><|det|>[[x1, y1, x2, y2]]<|/det|> lines on a 0-1000
@@ -401,6 +460,11 @@ message PageDocument {
   // cost. The same value rides every item's source list; it is repeated
   // here so a fragment with no items still says how its answer ended.
   ai.pipestream.document.v1.GenerationSource generation = 4;
+  // The vision route the page was read on, when the request named one or
+  // the endpoint reported one. Unset when neither did, which for a model
+  // with one route is every page, and for Granite Docling v2 500M comes
+  // with PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED.
+  DensityRouteUsed density_route = 5;
 }
 
 // One place a converted page is less than the model's answer, reported
@@ -471,6 +535,33 @@ enum PageWarningCode {
   // token that is not a number. The item is in the fragment with its text,
   // on the full-page box instead of its own. The message counts them.
   PAGE_WARNING_CODE_LOCATION_UNREADABLE = 9;
+  // The model declared a table and returned no cells for it: a region and
+  // perhaps a caption, no rows or columns (Granite Docling v2 2B does this
+  // when asked for the table and layout tasks together). The TableItem is
+  // in the fragment with its box and captions and an empty TableData; ref
+  // names it. The table's content is not in the fragment: ask again with
+  // the full-page prompt or the table task alone.
+  PAGE_WARNING_CODE_TABLE_CELLS_MISSING = 10;
+  // A Granite Docling v2 500M page (response format DocLang) was read on a
+  // vision route nobody named: the request left the choice to the
+  // endpoint, and the endpoint's answer did not say which route it took. An endpoint that does not run
+  // the model's density router (plain vLLM) reads every page on the coarse
+  // route, dense pages too, so small print, formulas and close columns may
+  // be misread. Serve the model behind an endpoint that routes and reports
+  // the route, or set DocLangOptions.density_route.
+  PAGE_WARNING_CODE_DENSITY_ROUTE_UNREPORTED = 11;
+  // The request asked for one vision route and the endpoint reported the
+  // other. The page's density_route carries the endpoint's; the message
+  // names both.
+  PAGE_WARNING_CODE_DENSITY_ROUTE_NOT_HONORED = 12;
+  // A DocLang answer ended inside an element: cut off at max_tokens in the
+  // middle of a table or a paragraph, so the element and the answer never
+  // close. The elements before it are whole. This one is in the fragment
+  // too, built from the part of it that arrived: a table holds the rows
+  // that came, a text its first words. ref names its item; empty when
+  // nothing of it could be mapped. A page cut this way also carries
+  // PAGE_WARNING_CODE_GENERATION_TRUNCATED when the endpoint said so.
+  PAGE_WARNING_CODE_ELEMENT_INCOMPLETE = 13;
 }
 
 // Unmapped model output or a page failure.
@@ -495,6 +586,9 @@ message PageRaw {
   // What the endpoint answered, when error_code is
   // PAGE_ERROR_CODE_ENDPOINT_HTTP_ERROR. Unset otherwise.
   EndpointError endpoint_error = 6;
+  // The vision route behind text, as PageDocument.density_route. Unset on
+  // endpoint failure and when no route is known.
+  DensityRouteUsed density_route = 7;
 }
 
 // Why a page produced a PageRaw instead of a PageDocument.

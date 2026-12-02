@@ -11,6 +11,7 @@
 // numeric references are decoded.
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,6 +29,11 @@ struct MarkupNode {
     std::string text;
     std::vector<std::pair<std::string, std::string>> attrs;
     std::vector<std::unique_ptr<MarkupNode>> children;
+    // True for an element whose own closing tag was read, or that was
+    // written empty ("<x/>", an HTML void element). False for one the end
+    // of input, an outer closing tag or an HTML sibling ended, and for a
+    // text node.
+    bool closed = false;
 
     bool is_text() const { return tag.empty(); }
     bool has_attr(std::string_view name) const;
@@ -46,7 +52,15 @@ enum class MarkupMode {
 
 // Parses `text` into a synthetic root (tag "root") holding the top-level
 // nodes.
-std::unique_ptr<MarkupNode> parse_markup(std::string_view text, MarkupMode mode);
+//
+// `sibling_blocks` names elements that never nest in one another (DocLang's
+// text blocks). A stray closing tag is normally dropped; a stray closing
+// tag for one of these, met while the innermost open element is another of
+// them, ends that element instead: the model closed a block with the wrong
+// block's tag, and leaving it open would nest the rest of the answer
+// inside it.
+std::unique_ptr<MarkupNode> parse_markup(std::string_view text, MarkupMode mode,
+                                         std::span<const std::string_view> sibling_blocks = {});
 
 // Appends `codepoint` to `out` as UTF-8.
 void append_utf8(std::string* out, unsigned codepoint);

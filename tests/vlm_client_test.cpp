@@ -35,6 +35,15 @@ struct ScriptableVlm {
     // When set, the 200 carries the generation facts an OpenAI-compatible
     // endpoint reports: the answering model, the stop reason, usage.
     std::atomic<bool> report_generation{false};
+    // What the reply says ended a "stop" finish, as vLLM reports it beside
+    // finish_reason: 0 nothing, 1 a stop string, 2 a stop token id, 3 null.
+    std::atomic<int> stop_reason_kind{0};
+    // The vision route the reply reports, as an endpoint that picks one
+    // does: 0 none, 1 fine, 2 coarse, 3 a value that is not a boolean.
+    std::atomic<int> route_kind{0};
+    // The last request's mm_processor_kwargs.fine_route: 1 true, 0 false,
+    // -1 when the request carried none.
+    std::atomic<int> asked_fine_route{-1};
     // The top_logprobs value the last request asked for, -1 when the
     // request omitted the parameter.
     std::atomic<int> asked_top_logprobs{-1};
@@ -77,6 +86,11 @@ struct ScriptableVlm {
             }
             const nlohmann::json asked =
                 nlohmann::json::parse(request.body, nullptr, false);
+            asked_fine_route =
+                asked.is_object() && asked.contains("mm_processor_kwargs") &&
+                        asked["mm_processor_kwargs"].contains("fine_route")
+                    ? (asked["mm_processor_kwargs"]["fine_route"].get<bool>() ? 1 : 0)
+                    : -1;
             asked_top_logprobs = asked.is_object() && asked.contains("top_logprobs")
                                      ? asked["top_logprobs"].get<int>()
                                      : -1;
@@ -119,6 +133,21 @@ struct ScriptableVlm {
                 reply["usage"] = {{"prompt_tokens", 1200},
                                   {"completion_tokens", 4096},
                                   {"total_tokens", 5296}};
+            }
+            if (const int kind = stop_reason_kind.load(); kind != 0) {
+                reply["choices"][0]["finish_reason"] = "stop";
+                if (kind == 1) {
+                    reply["choices"][0]["stop_reason"] = "</doclang>";
+                } else if (kind == 2) {
+                    reply["choices"][0]["stop_reason"] = 100257;
+                } else {
+                    reply["choices"][0]["stop_reason"] = nullptr;
+                }
+            }
+            if (const int kind = route_kind.load(); kind == 1 || kind == 2) {
+                reply["mm_processor_kwargs"] = {{"fine_route", kind == 1}};
+            } else if (kind == 3) {
+                reply["mm_processor_kwargs"] = {{"fine_route", 1}};
             }
             response.set_content(reply.dump(), "application/json");
         };
@@ -527,8 +556,48 @@ int main() {
         // rather than guessing.
         vlm::VlmResult silent = vlm::generate(call_to(fake.endpoint()));
         require(silent.ok && silent.finish_reason.empty() && silent.model.empty() &&
-                    !silent.has_usage,
+                    !silent.has_usage && !silent.stop_matched,
                 "absent generation facts stay absent");
+
+        // vLLM's stop_reason: the stop string or stop token id that ended
+        // the answer, null when the model ended on its own.
+        for (const auto& [kind, matched] : {std::pair{1, true}, {2, true}, {3, false}}) {
+            fake.stop_reason_kind = kind;
+            const vlm::VlmResult stopped = vlm::generate(call_to(fake.endpoint()));
+            require(stopped.ok && stopped.finish_reason == "stop",
+                    "a stop finish is read: " + stopped.error);
+            require(stopped.stop_matched == matched,
+                    "stop_reason kind " + std::to_string(kind) +
+                        (matched ? " is a matched stop" : " is the model's own end"));
+        }
+        fake.stop_reason_kind = 0;
+
+        // The vision route: left out of the request unless the call names
+        // one, sent as mm_processor_kwargs.fine_route when it does, and read
+        // back from an endpoint that reports the route it took.
+        {
+            vlm::VlmCall routed = call_to(fake.endpoint());
+            vlm::VlmResult answer = vlm::generate(routed);
+            require(answer.ok && fake.asked_fine_route == -1 && !answer.fine_route,
+                    "no route is sent or read by default: " + answer.error);
+            for (const bool fine : {true, false}) {
+                routed.fine_route = fine;
+                answer = vlm::generate(routed);
+                require(answer.ok && fake.asked_fine_route == (fine ? 1 : 0),
+                        "the call's route reaches the wire");
+                require(!answer.fine_route, "a route the endpoint did not report is not read");
+            }
+            routed.fine_route.reset();
+            for (const auto& [kind, expected] :
+                 {std::pair{1, std::optional<bool>(true)}, {2, std::optional<bool>(false)},
+                  {3, std::optional<bool>()}}) {
+                fake.route_kind = kind;
+                answer = vlm::generate(routed);
+                require(answer.ok && answer.fine_route == expected,
+                        "route kind " + std::to_string(kind) + " is read as the endpoint sent it");
+            }
+            fake.route_kind = 0;
+        }
 
         // The recorded endpoint drops any path prefix: deployments put
         // tokens there and a fragment must not carry them.

@@ -38,9 +38,10 @@ const PresetSpec* find_preset_by_name(const std::string& name);
 
 // Resolves the effective model name, prompt, response format, stop strings,
 // and max_tokens for one request. preset_raw wins when preset is
-// VLM_PRESET_RAW; explicit request fields (prompt, response_format)
-// override preset defaults. Returns false when no model name can be
-// resolved.
+// VLM_PRESET_RAW: its defaults are the DocTags ones, or the typed preset's
+// when preset_raw is a Granite Docling v2 repository. Explicit request
+// fields (prompt, response_format) override preset defaults. Returns false
+// when no model name can be resolved.
 bool resolve_request(const ai::pipestream::vlm::v1::ConvertOptions& options,
                      std::string* model, std::string* prompt,
                      ai::pipestream::vlm::v1::ResponseFormat* format,
@@ -67,6 +68,23 @@ bool response_format_served(ai::pipestream::vlm::v1::ResponseFormat format);
 bool resolve_doclang_prompt(const ai::pipestream::vlm::v1::DocLangOptions& doclang,
                             ai::pipestream::vlm::v1::ResponseFormat format,
                             std::string* prompt_override, std::string* error);
+
+// Whether the request's model is Granite Docling v2 500M, the one model
+// here with two vision routes and a density router: the default preset, the
+// typed one, or VLM_PRESET_RAW naming its repository. `model` is the name
+// resolve_request resolved.
+bool has_density_router(const ai::pipestream::vlm::v1::ConvertOptions& options,
+                        const std::string& model);
+
+// Validates ConvertOptions.doclang.density_route against `format` and the
+// model, and turns it into the request's fine_route: unset when the request
+// leaves the route to the endpoint. Returns false and populates `error` for
+// a value outside the enum, a format other than DocLang, or Granite Docling
+// v2 2B, which has one route.
+bool resolve_density_route(const ai::pipestream::vlm::v1::ConvertOptions& options,
+                           ai::pipestream::vlm::v1::ResponseFormat format,
+                           const std::string& model, std::optional<bool>* fine_route,
+                           std::string* error);
 
 // Applies docling's Granite Docling v2 generation settings (stop strings
 // "</doclang>" and "<|end_of_text|>", temperature 0.0, skip_special_tokens

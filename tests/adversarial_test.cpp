@@ -1111,6 +1111,34 @@ void verify_presets_adversarial() {
                 prompt == "Transcribe.",
             "prompt override wins on RAW");
 
+    // RAW naming a Granite Docling v2 repository is that model: the typed
+    // preset's DocLang request, not the DocTags defaults.
+    for (const auto& [repo, tokens] : {std::pair{"ibm-granite/granite-docling-v2-500m", 8192},
+                                       {"ibm-granite/granite-docling-v2-2b", 16384}}) {
+        options = vlmv1::ConvertOptions();
+        options.set_preset(vlmv1::VLM_PRESET_RAW);
+        options.set_preset_raw(repo);
+        require(vlm::resolve_request(options, &model, &prompt, &format, &stop, &max_tokens),
+                std::string("RAW ") + repo + " resolves");
+        require(model == repo && prompt == "<doclang>" &&
+                    format == vlmv1::RESPONSE_FORMAT_DOCLANG && max_tokens == tokens &&
+                    stop.size() == 2 && stop[0] == "</doclang>" && stop[1] == "<|end_of_text|>",
+                std::string("RAW ") + repo + " takes the typed preset's request, got format " +
+                    vlmv1::ResponseFormat_Name(format));
+        // The caller's own format still wins.
+        options.set_response_format(vlmv1::RESPONSE_FORMAT_MARKDOWN);
+        require(vlm::resolve_request(options, &model, &prompt, &format, &stop, &max_tokens) &&
+                    format == vlmv1::RESPONSE_FORMAT_MARKDOWN,
+                "an explicit response_format overrides the v2 default on RAW");
+    }
+    // A name that only resembles one stays on the DocTags defaults.
+    options = vlmv1::ConvertOptions();
+    options.set_preset(vlmv1::VLM_PRESET_RAW);
+    options.set_preset_raw("mirror/granite-docling-v2-2b");
+    require(vlm::resolve_request(options, &model, &prompt, &format, &stop, &max_tokens) &&
+                format == vlmv1::RESPONSE_FORMAT_DOCTAGS && stop.empty() && max_tokens == 4096,
+            "RAW with another repository keeps the DocTags defaults");
+
     // preset_raw on a named preset overrides only the model name.
     options = vlmv1::ConvertOptions();
     options.set_preset(vlmv1::VLM_PRESET_SMOLDOCLING);

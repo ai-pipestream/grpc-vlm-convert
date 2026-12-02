@@ -40,6 +40,20 @@ GRPC_VLM_TEST_PNG=/path/to/page.png \
   ./build/vlm-golden-test
 ```
 
+With neither variable below the page goes through the server's default
+preset (`granite-docling-v2-500m`). `GRPC_VLM_TEST_PRESET` names another
+by its report name, so the endpoint gets that preset's own prompt,
+response format, stop strings and token budget; `GRPC_VLM_TEST_PRESET_RAW`
+replaces only the model name on the wire, for an endpoint that serves the
+model under another name:
+
+```sh
+GRPC_VLM_TEST_ENDPOINT=http://localhost:8000 \
+GRPC_VLM_TEST_PNG=/path/to/page.png \
+GRPC_VLM_TEST_PRESET=granite-docling-v2-2b \
+  ./build/vlm-golden-test
+```
+
 On a host that is meant to have a VLM server, set
 `GRPC_VLM_TEST_REQUIRE_ENDPOINT=1` as well: a missing endpoint or page
 raster is then a failure, not a skip, so a suite that ran no real model

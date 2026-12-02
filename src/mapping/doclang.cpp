@@ -104,11 +104,40 @@ class DocLangBuilder {
         }
     }
 
-    void walk_root(const MarkupNode& root) {
+    // `unfinished` is the top-level element the answer broke off inside,
+    // or nullptr: it is mapped from what arrived of it like any other, and
+    // the page says which item that is.
+    void walk_root(const MarkupNode& root, const MarkupNode* unfinished) {
         for (const auto& child : root.children) {
-            if (!child->is_text()) {
-                dispatch(*child, LayoutWriter::kBody);
+            if (child->is_text()) {
+                continue;
             }
+            const int tables = out_->tables_size();
+            const int pictures = out_->pictures_size();
+            const int groups = out_->groups_size();
+            const int texts = out_->texts_size();
+            dispatch(*child, LayoutWriter::kBody);
+            if (child.get() != unfinished) {
+                continue;
+            }
+            // The item the element became: its table or picture when it is
+            // one, else the first group or text it built.
+            std::string ref;
+            if (out_->tables_size() > tables) {
+                ref = body_child_ref(BodyChild::TABLE, tables);
+            } else if (out_->pictures_size() > pictures) {
+                ref = body_child_ref(BodyChild::PICTURE, pictures);
+            } else if (out_->groups_size() > groups) {
+                ref = body_child_ref(BodyChild::GROUP, groups);
+            } else if (out_->texts_size() > texts) {
+                ref = body_child_ref(BodyChild::TEXT, texts);
+            }
+            add_warning(w_.warnings(), vlmv1::PAGE_WARNING_CODE_ELEMENT_INCOMPLETE,
+                        "the answer ends inside a <" + child->tag +
+                            "> element that never closes; " +
+                            (ref.empty() ? "nothing of it could be mapped"
+                                         : "its item holds only the part that arrived"),
+                        ref);
         }
     }
 
@@ -262,6 +291,12 @@ class DocLangBuilder {
         return true;
     }
 
+    // An element that holds a location and nothing else, as a layout-only
+    // answer writes its captions: no text to keep, a region to keep.
+    bool located_empty(const MarkupNode& el) const {
+        return empty_block(el) && head_box(el).has_value();
+    }
+
     // _extract_text_with_formatting: a lone formatting child (recursively)
     // becomes the run's formatting.
     static std::string text_with_formatting(const MarkupNode& el, docv1::Formatting* f,
@@ -288,7 +323,7 @@ class DocLangBuilder {
             if (node->is_text()) {
                 const std::string text = trim(node->text);
                 if (!text.empty()) {
-                    w_.styled_text(docv1::DOC_ITEM_LABEL_TEXT, std::nullopt, text, formatting, "",
+                    w_.styled_text(docv1::DOC_ITEM_LABEL_TEXT, inline_box_, text, formatting, "",
                                    parent);
                 }
             } else if (kFormatTags.contains(node->tag)) {
@@ -298,8 +333,26 @@ class DocLangBuilder {
                 }
                 merge_format(node->tag, &merged);
                 inline_runs(children(*node), parent, &merged);
+            } else if (node->tag == "rtl") {
+                // A right-to-left run wraps its text as a formatting tag
+                // does and adds nothing the Document types: its words are
+                // runs of the element it sits in.
+                inline_runs(children(*node), parent, formatting);
             } else {
                 dispatch(*node, parent);
+            }
+        }
+    }
+
+    // `nodes` with every <rtl> wrapper replaced by what it wraps, so a list
+    // item written in a right-to-left script reads like any other.
+    static void unwrap_rtl(const std::vector<const MarkupNode*>& nodes,
+                           std::vector<const MarkupNode*>* out) {
+        for (const MarkupNode* node : nodes) {
+            if (!node->is_text() && node->tag == "rtl") {
+                unwrap_rtl(children(*node), out);
+            } else {
+                out->push_back(node);
             }
         }
     }
@@ -328,8 +381,10 @@ class DocLangBuilder {
     Ref inline_host(const MarkupNode& el, Ref parent, docv1::DocItemLabel label) {
         const int texts_before = out_->texts_size();
         const int groups_before = out_->groups_size();
-        const Ref host = w_.styled_text(label, head_box(el), "", nullptr, "", parent);
+        const Box box = head_box(el);
+        const Ref host = w_.styled_text(label, box, "", nullptr, "", parent);
         const Ref group = w_.inline_group(host);
+        const InlineBox within(this, box);
         inline_runs(body_nodes(el), group, nullptr);
         layer_subtree(texts_before, groups_before, el);
         return host;
@@ -366,6 +421,14 @@ class DocLangBuilder {
             }
             const std::string text = trim(get_text(*child));
             if (text.empty()) {
+                // A layout-only answer locates a caption and gives no text:
+                // the region and the link to its owner are still content.
+                if (located_empty(*child)) {
+                    const Ref caption = w_.styled_text(docv1::DOC_ITEM_LABEL_CAPTION,
+                                                       head_box(*child), "", nullptr, "");
+                    apply_layer(caption, *child);
+                    captions.push_back(caption);
+                }
                 continue;
             }
             if (!simple_text(*child)) {
@@ -410,7 +473,12 @@ class DocLangBuilder {
             layer_subtree(texts_before, groups_before, el);
             return;
         }
-        const Box box = head_box(el);
+        // An inline element (a formula inside a located text) has no
+        // location of its own: it sits in its host's region.
+        Box box = head_box(el);
+        if (!box) {
+            box = inline_box_;
+        }
         docv1::Formatting formatting;
         bool formatted = false;
         const std::string text = text_with_formatting(el, &formatting, &formatted);
@@ -520,8 +588,10 @@ class DocLangBuilder {
         }
     }
 
-    void list_item(const std::vector<const MarkupNode*>& nodes, Ref group, bool ordered,
+    void list_item(const std::vector<const MarkupNode*>& wrapped, Ref group, bool ordered,
                    const std::string& marker) {
+        std::vector<const MarkupNode*> nodes;
+        unwrap_rtl(wrapped, &nodes);
         std::vector<const MarkupNode*> content;
         bool skipping = true;
         for (const MarkupNode* node : nodes) {
@@ -581,6 +651,7 @@ class DocLangBuilder {
             }
             const Ref item = w_.list_item(box, "", ordered, marker, group);
             const Ref inline_group = w_.inline_group(item);
+            const InlineBox within(this, box);
             inline_runs(content, inline_group, nullptr);
             return;
         }
@@ -641,7 +712,7 @@ class DocLangBuilder {
                                                   ? docv1::DOC_ITEM_LABEL_CAPTION
                                                   : docv1::DOC_ITEM_LABEL_FOOTNOTE;
             const std::string text = trim(get_text(*child));
-            if (text.empty()) {
+            if (text.empty() && !located_empty(*child)) {
                 continue;
             }
             const Ref item = w_.styled_text(label, head_box(*child), text, nullptr, "");
@@ -766,6 +837,7 @@ class DocLangBuilder {
             if (otsl == nullptr) {
                 const Ref t = w_.table(std::nullopt, {}, parent);
                 attach(t, captions, footnotes);
+                note_table_without_cells(t, false);
                 return;
             }
         } else {
@@ -777,6 +849,20 @@ class DocLangBuilder {
         }
         apply_layer(t, *otsl);
         attach(t, captions, footnotes);
+        note_table_without_cells(t, head_box(*otsl).has_value());
+    }
+
+    // A table the answer declared and gave no cells for is in the fragment
+    // with its box and captions, and is not a table that mapped: the page
+    // says so, so the caller can tell the two apart and ask again.
+    void note_table_without_cells(Ref table, bool located) {
+        if (w_.table_item(table)->data().table_cells_size() > 0) {
+            return;
+        }
+        add_warning(w_.warnings(), vlmv1::PAGE_WARNING_CODE_TABLE_CELLS_MISSING,
+                    std::string("table has ") + (located ? "a region" : "no region") +
+                        " and no cells: the answer gave it no rows or columns",
+                    body_child_ref(BodyChild::TABLE, table.index));
     }
 
     void picture(const MarkupNode& el, Ref parent) {
@@ -865,7 +951,8 @@ class DocLangBuilder {
         static const std::set<std::string> kTextLike = {
             "text",   "caption", "footnote",      "page_header", "page_footer",
             "code",   "formula", "ldiv",          "bold",        "italic",
-            "underline", "strikethrough", "subscript", "superscript", "content"};
+            "underline", "strikethrough", "subscript", "superscript", "content",
+            "rtl"};
         const std::string& name = el.tag;
         if (name == "track" || name == "page_break") {
             return;
@@ -917,6 +1004,27 @@ class DocLangBuilder {
         }
     }
 
+    // While the inline content of a located element is written, its runs
+    // and inline children take that element's box: they carry no location
+    // of their own and lie inside its region, not across the page. An
+    // element with no box of its own leaves the enclosing one in place.
+    class InlineBox {
+      public:
+        InlineBox(DocLangBuilder* builder, const Box& box)
+            : builder_(builder), outer_(builder->inline_box_) {
+            if (box) {
+                builder_->inline_box_ = box;
+            }
+        }
+        ~InlineBox() { builder_->inline_box_ = outer_; }
+        InlineBox(const InlineBox&) = delete;
+        InlineBox& operator=(const InlineBox&) = delete;
+
+      private:
+        DocLangBuilder* builder_;
+        Box outer_;
+    };
+
     LayoutWriter& w_;
     const PageContext& page_;
     docv1::Document* out_;
@@ -924,10 +1032,23 @@ class DocLangBuilder {
     double res_h_ = 512;
     int res_ = 512;
     std::optional<Ref> last_code_;
+    Box inline_box_;
 };
 
-// _DOCLANG_OPEN_RE then the first </doclang> after "<doclang".
-std::optional<std::string> doclang_fragment(const std::string& text) {
+// _DOCLANG_OPEN_RE then the first </doclang> after "<doclang". Docling
+// stops there: an answer with no closing tag is no fragment. Here it is
+// read to its end instead, because both ways a model leaves the tag off
+// are answers with a page in them: cut off at max_tokens (the long pages,
+// which lose the most), and an endpoint that strips the </doclang> stop
+// string. A tag the cut left half written is dropped, so its characters
+// never pass for text.
+struct DocLangFragment {
+    std::string xml;
+    // False when the answer ended before </doclang>.
+    bool closed = true;
+};
+
+std::optional<DocLangFragment> doclang_fragment(const std::string& text) {
     bool open = false;
     for (size_t at = text.find("<doclang"); at != std::string::npos;
          at = text.find("<doclang", at + 1)) {
@@ -945,22 +1066,126 @@ std::optional<std::string> doclang_fragment(const std::string& text) {
     }
     const size_t start = text.find("<doclang");
     const size_t end = text.find("</doclang>", start);
-    if (end == std::string::npos) {
-        return std::nullopt;
+    if (end != std::string::npos) {
+        return DocLangFragment{.xml = text.substr(start, end + 10 - start), .closed = true};
     }
-    return text.substr(start, end + 10 - start);
+    DocLangFragment open_ended{.xml = text.substr(start), .closed = false};
+    const size_t last_open = open_ended.xml.rfind('<');
+    if (last_open != std::string::npos && last_open > 0 &&
+        open_ended.xml.find('>', last_open) == std::string::npos) {
+        open_ended.xml.resize(last_open);
+    }
+    return open_ended;
+}
+
+// The model sometimes writes a right-to-left run inside a CDATA section:
+// "<![CDATA[<rtl>words</rtl>]]>". CDATA is character data, so the run's
+// tags would become part of the text. A section whose <rtl> tags pair up
+// (open, close, open, close, never nested) is rewritten with the tags
+// outside and the words still literal; any other section is left as it is,
+// a lone or unbalanced "<rtl>" included, because that is text someone
+// wrote.
+std::string lift_rtl_out_of_cdata(const std::string& xml) {
+    constexpr std::string_view kOpen = "<![CDATA[";
+    constexpr std::string_view kClose = "]]>";
+    constexpr std::string_view kRtl = "<rtl>";
+    constexpr std::string_view kRtlEnd = "</rtl>";
+    if (xml.find(kOpen) == std::string::npos || xml.find(kRtl) == std::string::npos) {
+        return xml;
+    }
+    const auto section = [&](std::string_view data) {
+        return data.empty() ? std::string()
+                            : std::string(kOpen) + std::string(data) + std::string(kClose);
+    };
+    std::string out;
+    out.reserve(xml.size());
+    size_t at = 0;
+    for (;;) {
+        const size_t open = xml.find(kOpen, at);
+        if (open == std::string::npos) {
+            break;
+        }
+        const size_t close = xml.find(kClose, open + kOpen.size());
+        if (close == std::string::npos) {
+            break;
+        }
+        const std::string_view data =
+            std::string_view(xml).substr(open + kOpen.size(), close - open - kOpen.size());
+        // Walk the data as alternating outside / inside runs.
+        std::string rewritten;
+        bool paired = false;
+        bool balanced = true;
+        size_t pos = 0;
+        while (balanced) {
+            const size_t start = data.find(kRtl, pos);
+            if (data.substr(pos, start == std::string_view::npos ? start : start - pos)
+                    .find(kRtlEnd) != std::string_view::npos) {
+                balanced = false;  // a closing tag with nothing open
+                break;
+            }
+            if (start == std::string_view::npos) {
+                rewritten += section(data.substr(pos));
+                break;
+            }
+            const size_t end = data.find(kRtlEnd, start + kRtl.size());
+            const std::string_view inside =
+                end == std::string_view::npos
+                    ? std::string_view()
+                    : data.substr(start + kRtl.size(), end - start - kRtl.size());
+            if (end == std::string_view::npos || inside.find(kRtl) != std::string_view::npos) {
+                balanced = false;  // never closed, or nested
+                break;
+            }
+            rewritten += section(data.substr(pos, start - pos));
+            rewritten += std::string(kRtl) + section(inside) + std::string(kRtlEnd);
+            paired = true;
+            pos = end + kRtlEnd.size();
+        }
+        out.append(xml, at, open - at);
+        if (balanced && paired) {
+            out += rewritten;
+        } else {
+            out.append(xml, open, close + kClose.size() - open);
+        }
+        at = close + kClose.size();
+    }
+    out.append(xml, at, std::string::npos);
+    return out;
+}
+
+// The top-level element an open-ended answer broke off inside: the last
+// thing under the root, when it is an element whose closing tag never
+// came. nullptr when the answer ended between elements (only the root's
+// own closing tag is missing).
+const MarkupNode* unfinished_element(const MarkupNode& root) {
+    for (auto it = root.children.rbegin(); it != root.children.rend(); ++it) {
+        const MarkupNode& child = **it;
+        if (child.is_text()) {
+            if (blank(child.text)) {
+                continue;
+            }
+            return nullptr;
+        }
+        return child.closed ? nullptr : &child;
+    }
+    return nullptr;
 }
 
 }  // namespace
 
 bool map_doclang(const std::string& text, const PageContext& page, docv1::Document* out,
                  std::string* error, std::vector<vlmv1::PageWarning>* warnings) {
-    const std::optional<std::string> fragment = doclang_fragment(text);
+    const std::optional<DocLangFragment> fragment = doclang_fragment(text);
     if (!fragment) {
         *error = "No <doclang> XML fragment found in VLM response.";
         return false;
     }
-    const std::unique_ptr<MarkupNode> parsed = parse_markup(*fragment, MarkupMode::kXml);
+    // The text blocks of a page stand side by side, so one closed with
+    // another's tag (a <text> ended by </heading>) is closed.
+    static constexpr std::string_view kTextBlocks[] = {"text",     "heading",     "caption",
+                                                       "footnote", "page_header", "page_footer"};
+    const std::unique_ptr<MarkupNode> parsed =
+        parse_markup(lift_rtl_out_of_cdata(fragment->xml), MarkupMode::kXml, kTextBlocks);
     const MarkupNode* root = find_element(*parsed, "doclang");
     if (root == nullptr) {
         *error = "No <doclang> XML fragment found in VLM response.";
@@ -969,7 +1194,7 @@ bool map_doclang(const std::string& text, const PageContext& page, docv1::Docume
     LayoutWriter w(page, out, warnings);
     DocLangBuilder builder(w, page, out);
     builder.set_resolution(*root);
-    builder.walk_root(*root);
+    builder.walk_root(*root, fragment->closed ? nullptr : unfinished_element(*root));
     // "<doclang></doclang>" is the model declaring a page with nothing on
     // it. A root that holds text or elements the walk built no item from
     // is an answer the mapper could not use.
