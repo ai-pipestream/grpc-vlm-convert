@@ -262,6 +262,12 @@ class DocLangBuilder {
         return true;
     }
 
+    // An element that holds a location and nothing else, as a layout-only
+    // answer writes its captions: no text to keep, a region to keep.
+    bool located_empty(const MarkupNode& el) const {
+        return empty_block(el) && head_box(el).has_value();
+    }
+
     // _extract_text_with_formatting: a lone formatting child (recursively)
     // becomes the run's formatting.
     static std::string text_with_formatting(const MarkupNode& el, docv1::Formatting* f,
@@ -366,6 +372,14 @@ class DocLangBuilder {
             }
             const std::string text = trim(get_text(*child));
             if (text.empty()) {
+                // A layout-only answer locates a caption and gives no text:
+                // the region and the link to its owner are still content.
+                if (located_empty(*child)) {
+                    const Ref caption = w_.styled_text(docv1::DOC_ITEM_LABEL_CAPTION,
+                                                       head_box(*child), "", nullptr, "");
+                    apply_layer(caption, *child);
+                    captions.push_back(caption);
+                }
                 continue;
             }
             if (!simple_text(*child)) {
@@ -641,7 +655,7 @@ class DocLangBuilder {
                                                   ? docv1::DOC_ITEM_LABEL_CAPTION
                                                   : docv1::DOC_ITEM_LABEL_FOOTNOTE;
             const std::string text = trim(get_text(*child));
-            if (text.empty()) {
+            if (text.empty() && !located_empty(*child)) {
                 continue;
             }
             const Ref item = w_.styled_text(label, head_box(*child), text, nullptr, "");

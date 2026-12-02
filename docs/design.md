@@ -322,6 +322,11 @@ reported, never dropped in silence:
   `<loc_>` token that is not a number), counted. Docling skips such a
   dots.ocr element; this server keeps its words.
 
+DocLang layout-only answers (tasks with `layout` and without `ocr`)
+locate elements and give them no text. A located heading, text, caption
+or float-group satellite with no text is kept as an item with its box and
+empty text, and a caption stays linked to its table or picture.
+
 A Nemotron Parse double or triple pass crops at most 80 regions; a page
 with more reports the rest under
 `PAGE_WARNING_CODE_NEMOTRON_PASS_INCOMPLETE`. When a pass merges crops

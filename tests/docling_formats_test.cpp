@@ -567,6 +567,73 @@ void verify_doclang() {
             "doclang: whitespace-only level-2 heading keeps section_header and box");
 }
 
+// A layout-only answer (tasks with <layout> and without <ocr>) locates a
+// caption and gives it no text. The region and the link to its picture or
+// table are still content (#45); 500M on an Arc B70, 2026-12-01.
+void verify_doclang_located_captions_without_text() {
+    const std::string layout_only =
+        "<doclang><picture><location value=\"60\"/><location value=\"60\"/>"
+        "<location value=\"300\"/><location value=\"200\"/><caption>"
+        "<location value=\"60\"/><location value=\"205\"/><location value=\"300\"/>"
+        "<location value=\"215\"/></caption></picture><table><location value=\"60\"/>"
+        "<location value=\"240\"/><location value=\"300\"/><location value=\"300\"/>"
+        "<caption><location value=\"60\"/><location value=\"305\"/>"
+        "<location value=\"300\"/><location value=\"315\"/></caption>"
+        "<fcel/>a<fcel/>b<nl/></table></doclang>";
+    std::vector<vlmv1::PageWarning> warnings;
+    docv1::Document doc;
+    std::string error;
+    require(vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG, layout_only,
+                                       page_context(1240, 1754), &doc, &error, &warnings),
+            "doclang: layout-only captions map: " + error);
+    require(doc.pictures_size() == 1 && doc.tables_size() == 1,
+            "doclang: the picture and the table are there");
+    require(doc.texts_size() == 2,
+            "doclang: two located captions are kept, got " + std::to_string(doc.texts_size()));
+    for (int i = 0; i < doc.texts_size(); i++) {
+        const docv1::TextItemBase& caption = base(doc.texts(i));
+        require(caption.label() == docv1::DOC_ITEM_LABEL_CAPTION && caption.text().empty(),
+                "doclang: a caption with no text is a CAPTION item with empty text");
+        require(caption.prov_size() == 1 && caption.prov(0).bbox().r() < 1240 - 1 &&
+                    caption.prov(0).bbox().b() < 1754 - 1,
+                "doclang: the caption keeps its own box, not the page");
+    }
+    // 512 grid on a 1240x1754 page: x 60 -> 145.31, y 205 -> 702.29.
+    require(near(base(doc.texts(0)).prov(0).bbox().l(), 60 * 1240.0 / 512) &&
+                near(base(doc.texts(0)).prov(0).bbox().t(), 205 * 1754.0 / 512),
+            "doclang: the picture caption's box is the model's");
+    require(doc.pictures(0).captions_size() == 1 && doc.tables(0).captions_size() == 1,
+            "doclang: each located caption is linked to its owner");
+    require(doc.tables(0).data().num_rows() == 1 && doc.tables(0).data().num_cols() == 2,
+            "doclang: the table keeps its cells");
+    require(warnings.empty(), "doclang: nothing was lost, so nothing is warned about");
+
+    // A caption with neither text nor a location says nothing and stays out.
+    const docv1::Document bare = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><picture><location value=\"60\"/><location value=\"60\"/>"
+        "<location value=\"300\"/><location value=\"200\"/><caption></caption></picture>"
+        "</doclang>");
+    require(bare.texts_size() == 0 && bare.pictures(0).captions_size() == 0,
+            "doclang: an empty caption with no location is not an item");
+
+    // Float-group satellites: a located <text> (extra caption) and
+    // <footnote> with no text are kept the same way.
+    const docv1::Document group = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><group><picture><location value=\"60\"/><location value=\"60\"/>"
+        "<location value=\"300\"/><location value=\"200\"/></picture>"
+        "<text><location value=\"60\"/><location value=\"205\"/><location value=\"300\"/>"
+        "<location value=\"215\"/></text><footnote><location value=\"60\"/>"
+        "<location value=\"220\"/><location value=\"300\"/><location value=\"230\"/>"
+        "</footnote></group></doclang>");
+    require(group.pictures_size() == 1 && group.pictures(0).captions_size() == 1 &&
+                group.pictures(0).footnotes_size() == 1,
+            "doclang: located satellites with no text stay linked (captions " +
+                std::to_string(group.pictures(0).captions_size()) + ", footnotes " +
+                std::to_string(group.pictures(0).footnotes_size()) + ")");
+}
+
 void verify_mineru2_unsupported() {
     docv1::Document doc;
     std::string error;
@@ -610,6 +677,7 @@ int main() {
         verify_nemotron_parse_v3_5();
         verify_dropped_content_is_reported();
         verify_doclang();
+        verify_doclang_located_captions_without_text();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
