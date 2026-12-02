@@ -22,6 +22,7 @@
 
 #include "config.h"
 #include "fixture.h"
+#include "golden_request.h"
 #include "presets.h"
 #include "mapping/image_crop.h"
 #include "service/vlm_convert_service.h"
@@ -899,6 +900,83 @@ void verify_stop_reason_names_a_matched_stop(const std::shared_ptr<grpc::Channel
     }
 }
 
+// The golden test's first message, as golden_request.h builds it from
+// GRPC_VLM_TEST_PRESET and GRPC_VLM_TEST_PRESET_RAW, sent to the fake: what
+// a real endpoint is asked for each preset is pinned here (#43).
+void verify_golden_request(const std::shared_ptr<grpc::Channel>& channel, FakeVlm* fake) {
+    struct Sent {
+        grpc::Status status;
+        int documents = 0;
+        int raws = 0;
+    };
+    auto send = [&](const vlmv1::ConvertPagesRequest& first, const std::string& marker) {
+        auto stub = vlmv1::VlmConvertService::NewStub(channel);
+        grpc::ClientContext context;
+        auto stream = stub->ConvertPages(&context);
+        stream->Write(first);
+        vlmv1::ConvertPagesRequest request;
+        *request.mutable_page_image() = page(1, marker);
+        stream->Write(request);
+        stream->WritesDone();
+        Sent sent;
+        vlmv1::ConvertPagesResponse event;
+        while (stream->Read(&event)) {
+            sent.documents += event.has_page_document() ? 1 : 0;
+            sent.raws += event.has_page_raw() ? 1 : 0;
+        }
+        sent.status = stream->Finish();
+        return sent;
+    };
+    vlmv1::ConvertPagesRequest first;
+    std::string error;
+
+    // No variable set: the documented invocation. The message still carries
+    // options, so the stream runs, on the server's default preset.
+    require(golden_first_message(nullptr, nullptr, &first, &error) && first.has_options(),
+            "golden: the first message always carries options");
+    Sent sent = send(first, "DOCLANGPAGE");
+    require(sent.status.ok() && sent.documents == 1 && sent.raws == 0,
+            "golden: the default invocation converts its page: " + sent.status.error_message());
+    nlohmann::json body = fake->last_request();
+    require(body["model"] == "ibm-granite/granite-docling-v2-500m" &&
+                body["messages"][0]["content"][0]["text"] == "<doclang>" &&
+                body["max_tokens"] == 8192,
+            "golden: no preset named is the server's default preset on the wire");
+
+    // The 2B by name gets its own budget, not the default preset's.
+    require(golden_first_message("granite-docling-v2-2b", nullptr, &first, &error),
+            "golden: granite-docling-v2-2b is a preset name: " + error);
+    sent = send(first, "DOCLANGPAGE");
+    require(sent.status.ok() && sent.documents == 1,
+            "golden: the 2B preset converts: " + sent.status.error_message());
+    body = fake->last_request();
+    require(body["model"] == "ibm-granite/granite-docling-v2-2b" &&
+                body["messages"][0]["content"][0]["text"] == "<doclang>" &&
+                body["max_tokens"] == 16384 && body["stop"][0] == "</doclang>" &&
+                body["temperature"] == 0.0,
+            "golden: the 2B preset sends its own prompt, stops and 16384 tokens");
+
+    // A DocTags preset stays a DocTags request whatever the default is, and
+    // preset_raw swaps only the served model name.
+    require(golden_first_message("granite-docling", "served/granite-258m", &first, &error),
+            "golden: granite-docling is a preset name: " + error);
+    sent = send(first, "PLAIN");
+    require(sent.status.ok() && sent.documents == 1,
+            "golden: the DocTags preset converts: " + sent.status.error_message());
+    body = fake->last_request();
+    require(body["model"] == "served/granite-258m" &&
+                body["messages"][0]["content"][0]["text"] == "Convert this page to DocTags." &&
+                body["max_tokens"] == 8192 && body["stop"][0] == "</doctag>" &&
+                !body.contains("skip_special_tokens"),
+            "golden: the DocTags preset keeps its own request under another model name");
+
+    // An unknown name is refused before anything is sent, with the names
+    // that exist.
+    require(!golden_first_message("granite-docling-v3", nullptr, &first, &error) &&
+                error.contains("granite-docling-v3") && error.contains("granite-docling-v2-2b"),
+            "golden: an unknown preset name is an error that lists the known ones: " + error);
+}
+
 // Alternate readings: one JSON key out, hypotheses back on the fragment's
 // body group. Nothing asks for them by default, and nothing carries them
 // when nothing asked.
@@ -1763,6 +1841,7 @@ int main() {
         verify_stop_and_max_tokens(server.channel, &fake);
         verify_granite_v2_and_doclang_tasks(server.channel, &fake);
         verify_stop_reason_names_a_matched_stop(server.channel);
+        verify_golden_request(server.channel, &fake);
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);
         verify_truncated_generation(server.channel);
