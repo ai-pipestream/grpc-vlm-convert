@@ -696,6 +696,71 @@ void verify_doclang_inline_runs_keep_the_host_box() {
             "doclang: an answer with no locations keeps the full-page box");
 }
 
+// The 2B, asked for table, formula and layout together, returns a table's
+// region and caption and no cells. The TableItem stays; the page must say
+// its content is missing (#49); RTX 4080 through vLLM, 2026-12-01.
+void verify_doclang_table_without_cells_is_reported() {
+    const std::string tables_without_cells =
+        "<doclang><table><location value=\"81\"/><location value=\"43\"/>"
+        "<location value=\"430\"/><location value=\"77\"/><caption><location value=\"60\"/>"
+        "<location value=\"84\"/><location value=\"451\"/><location value=\"104\"/>"
+        "Table 3: (caption text cut)</caption></table><table><location value=\"81\"/>"
+        "<location value=\"113\"/><location value=\"430\"/><location value=\"138\"/>"
+        "<caption><location value=\"60\"/><location value=\"144\"/>"
+        "<location value=\"452\"/><location value=\"172\"/>Table 4: (caption text cut)"
+        "</caption></table><table><location value=\"110\"/><location value=\"179\"/>"
+        "<location value=\"401\"/><location value=\"201\"/><caption>"
+        "<location value=\"60\"/><location value=\"207\"/><location value=\"452\"/>"
+        "<location value=\"228\"/>Table 5: (caption text cut)</caption></table></doclang>";
+    std::vector<vlmv1::PageWarning> warnings;
+    docv1::Document doc;
+    std::string error;
+    require(vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG, tables_without_cells,
+                                       page_context(1240, 1754), &doc, &error, &warnings),
+            "doclang: tables without cells map: " + error);
+    require(doc.tables_size() == 3, "doclang: the three located tables stay");
+    require(warnings.size() == 3,
+            "doclang: each table without cells is reported, got " +
+                std::to_string(warnings.size()) + " warnings");
+    for (int i = 0; i < 3; i++) {
+        const docv1::TableItem& table = doc.tables(i);
+        require(table.data().num_rows() == 0 && table.data().table_cells_size() == 0 &&
+                    table.captions_size() == 1 && table.prov_size() == 1 &&
+                    table.prov(0).bbox().r() < 1240 - 1,
+                "doclang: the table keeps its box and caption and has no cells");
+        require(warnings[i].code() == vlmv1::PAGE_WARNING_CODE_TABLE_CELLS_MISSING &&
+                    warnings[i].ref() == "#/tables/" + std::to_string(i) &&
+                    warnings[i].message().find("no cells") != std::string::npos,
+                "doclang: the warning names the table: " + warnings[i].ref() + " " +
+                    warnings[i].message());
+    }
+
+    // A table that came back with cells raises nothing.
+    warnings.clear();
+    docv1::Document filled;
+    require(vlm::mapping::map_response(
+                vlmv1::RESPONSE_FORMAT_DOCLANG,
+                "<doclang><table><location value=\"81\"/><location value=\"43\"/>"
+                "<location value=\"430\"/><location value=\"77\"/><fcel/>a<fcel/>b<nl/>"
+                "</table></doclang>",
+                page_context(1240, 1754), &filled, &error, &warnings) &&
+                filled.tables(0).data().table_cells_size() == 2 && warnings.empty(),
+            "doclang: a table with cells is not warned about");
+
+    // A table element with neither a location nor cells still yields the
+    // item, and the same warning without a region.
+    warnings.clear();
+    docv1::Document unlocated;
+    require(vlm::mapping::map_response(vlmv1::RESPONSE_FORMAT_DOCLANG,
+                                       "<doclang><table></table></doclang>",
+                                       page_context(1240, 1754), &unlocated, &error, &warnings),
+            "doclang: an empty table element maps: " + error);
+    require(unlocated.tables_size() == 1 && warnings.size() == 1 &&
+                warnings[0].code() == vlmv1::PAGE_WARNING_CODE_TABLE_CELLS_MISSING &&
+                warnings[0].message().find("no region") != std::string::npos,
+            "doclang: an empty unlocated table is reported too");
+}
+
 void verify_mineru2_unsupported() {
     docv1::Document doc;
     std::string error;
@@ -741,6 +806,7 @@ int main() {
         verify_doclang();
         verify_doclang_located_captions_without_text();
         verify_doclang_inline_runs_keep_the_host_box();
+        verify_doclang_table_without_cells_is_reported();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());

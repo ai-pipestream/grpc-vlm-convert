@@ -788,6 +788,7 @@ class DocLangBuilder {
             if (otsl == nullptr) {
                 const Ref t = w_.table(std::nullopt, {}, parent);
                 attach(t, captions, footnotes);
+                note_table_without_cells(t, false);
                 return;
             }
         } else {
@@ -799,6 +800,20 @@ class DocLangBuilder {
         }
         apply_layer(t, *otsl);
         attach(t, captions, footnotes);
+        note_table_without_cells(t, head_box(*otsl).has_value());
+    }
+
+    // A table the answer declared and gave no cells for is in the fragment
+    // with its box and captions, and is not a table that mapped: the page
+    // says so, so the caller can tell the two apart and ask again.
+    void note_table_without_cells(Ref table, bool located) {
+        if (w_.table_item(table)->data().table_cells_size() > 0) {
+            return;
+        }
+        add_warning(w_.warnings(), vlmv1::PAGE_WARNING_CODE_TABLE_CELLS_MISSING,
+                    std::string("table has ") + (located ? "a region" : "no region") +
+                        " and no cells: the answer gave it no rows or columns",
+                    body_child_ref(BodyChild::TABLE, table.index));
     }
 
     void picture(const MarkupNode& el, Ref parent) {

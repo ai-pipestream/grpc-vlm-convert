@@ -475,6 +475,13 @@ enum PageWarningCode {
   // token that is not a number. The item is in the fragment with its text,
   // on the full-page box instead of its own. The message counts them.
   PAGE_WARNING_CODE_LOCATION_UNREADABLE = 9;
+  // The model declared a table and returned no cells for it: a region and
+  // perhaps a caption, no rows or columns (Granite Docling v2 2B does this
+  // when asked for the table and layout tasks together). The TableItem is
+  // in the fragment with its box and captions and an empty TableData; ref
+  // names it. The table's content is not in the fragment: ask again with
+  // the full-page prompt or the table task alone.
+  PAGE_WARNING_CODE_TABLE_CELLS_MISSING = 10;
 }
 
 // Unmapped model output or a page failure.

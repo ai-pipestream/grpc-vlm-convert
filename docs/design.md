@@ -321,6 +321,12 @@ reported, never dropped in silence:
   element whose bbox is missing or is not four numbers, a DocTags
   `<loc_>` token that is not a number), counted. Docling skips such a
   dots.ocr element; this server keeps its words.
+- `PAGE_WARNING_CODE_TABLE_CELLS_MISSING`: a DocLang table the model
+  declared and returned no cells for (Granite Docling v2 2B answers the
+  table and layout tasks together with a table's region and caption and
+  no cell tokens). The `TableItem` stays with its box and captions and an
+  empty `TableData`; the warning carries its ref, so a table whose
+  structure never arrived cannot pass for one that mapped.
 
 DocLang layout-only answers (tasks with `layout` and without `ocr`)
 locate elements and give them no text. A located heading, text, caption
