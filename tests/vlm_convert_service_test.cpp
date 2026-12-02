@@ -704,6 +704,65 @@ void verify_granite_v2_and_doclang_tasks(const std::shared_ptr<grpc::Channel>& c
                 "preset Granite Docling v2 generation settings");
     }
 
+    // A raw repo id that names a Granite Docling v2 model is that model:
+    // with no response_format of its own the request takes the typed
+    // preset's prompt, stops and budget, and the answer maps as DocLang.
+    // Read as DocTags it mapped to page-sized text and counted as converted
+    // (#44).
+    for (const auto& [repo, tokens] : {
+             std::pair{"ibm-granite/granite-docling-v2-500m", 8192},
+             std::pair{"ibm-granite/granite-docling-v2-2b", 16384},
+         }) {
+        vlmv1::ConvertOptions raw;
+        raw.set_preset(vlmv1::VLM_PRESET_RAW);
+        raw.set_preset_raw(repo);
+        Collected out = convert(channel, raw, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1 && out.raws.empty(),
+                std::string("raw ") + repo + " converts: " + out.status.error_message());
+        const docv1::Document& document = out.documents[0].document();
+        require(document.texts_size() == 2 && document.texts(0).has_title() &&
+                    document.texts(0).title().base().text() == "Granite v2 Title",
+                std::string("raw ") + repo + " maps its answer as DocLang, got " +
+                    std::to_string(document.texts_size()) + " text items");
+        // The fake's heading sits on (0,0)-(256,51) of the 512 grid.
+        const docv1::BoundingBox& box = document.texts(0).title().base().prov(0).bbox();
+        require(box.r() < 600 && box.b() < 200,
+                std::string("raw ") + repo + " keeps the model's locations, not the page");
+        const nlohmann::json body = fake->last_request();
+        require(body["model"] == repo &&
+                    body["messages"][0]["content"][0]["text"] == "<doclang>" &&
+                    body["max_tokens"] == tokens && body["stop"].is_array() &&
+                    body["stop"].size() == 2 && body["stop"][0] == "</doclang>" &&
+                    body["stop"][1] == "<|end_of_text|>" && body["temperature"] == 0.0 &&
+                    body["skip_special_tokens"] == false &&
+                    body["include_stop_str_in_output"] == true,
+                std::string("raw ") + repo + " sends the typed preset's request");
+
+        // Typed DocLang tasks are valid on it for the same reason.
+        raw.mutable_doclang()->mutable_doclang_tasks()->add_values(vlmv1::DOC_LANG_TASK_TABLE);
+        out = convert(channel, raw, {page(1, "DOCLANGPAGE")});
+        require(out.status.ok() && out.documents.size() == 1,
+                std::string("raw ") + repo +
+                    " takes typed doclang tasks: " + out.status.error_message());
+        require(fake->last_request()["messages"][0]["content"][0]["text"] ==
+                    "<doclang> [<table>]",
+                std::string("raw ") + repo + " builds the task prompt");
+    }
+
+    // Any other raw model keeps the DocTags defaults.
+    {
+        vlmv1::ConvertOptions other;
+        other.set_preset(vlmv1::VLM_PRESET_RAW);
+        other.set_preset_raw("ibm-granite/granite-docling-v2-500m-mirror");
+        Collected out = convert(channel, other, {page(1, "PLAIN")});
+        require(out.status.ok() && out.documents.size() == 1,
+                "another raw model converts: " + out.status.error_message());
+        const nlohmann::json body = fake->last_request();
+        require(body["messages"][0]["content"][0]["text"] == "Convert this page to DocTags." &&
+                    body["max_tokens"] == 4096 && !body.contains("stop"),
+                "a raw model that is not a v2 repository keeps the DocTags request");
+    }
+
     // Raw repo id with RESPONSE_FORMAT_DOCLANG receives the same generation settings.
     {
         vlmv1::ConvertOptions raw;

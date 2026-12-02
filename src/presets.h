@@ -38,9 +38,10 @@ const PresetSpec* find_preset_by_name(const std::string& name);
 
 // Resolves the effective model name, prompt, response format, stop strings,
 // and max_tokens for one request. preset_raw wins when preset is
-// VLM_PRESET_RAW; explicit request fields (prompt, response_format)
-// override preset defaults. Returns false when no model name can be
-// resolved.
+// VLM_PRESET_RAW: its defaults are the DocTags ones, or the typed preset's
+// when preset_raw is a Granite Docling v2 repository. Explicit request
+// fields (prompt, response_format) override preset defaults. Returns false
+// when no model name can be resolved.
 bool resolve_request(const ai::pipestream::vlm::v1::ConvertOptions& options,
                      std::string* model, std::string* prompt,
                      ai::pipestream::vlm::v1::ResponseFormat* format,

@@ -565,8 +565,11 @@ the other `stop: ["</doctag>", "<|end_of_text|>"]` with `max_tokens`
 `skip_special_tokens: false`, `include_stop_str_in_output: true`, and
 `max_tokens` 8192 (500M) or 16384 (2B), with `ConvertOptions.doclang`
 building docling's `<doclang> [<task>, ...]` page prompt when tasks are
-selected; every other preset omits `stop` and uses 4096 (8192 for North
-Micro Vision). The
+selected. A `VLM_PRESET_RAW` request naming one of those repositories is
+the same model, so with no `response_format` of its own its answer is
+mapped as DocLang, like the typed preset's; every other raw model keeps
+the DocTags defaults. Every other preset omits `stop` and uses 4096 (8192
+for North Micro Vision). The
 `nemotron_parse_v3_5` format brings docling's own page settings with it,
 whatever the preset (section 3, Nemotron Parse double and triple pass).
 

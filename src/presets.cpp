@@ -90,6 +90,20 @@ const std::vector<PresetSpec> kPresets = {
      kDocLangPagePrompt, vlmv1::RESPONSE_FORMAT_DOCLANG, {"</doclang>", "<|end_of_text|>"}, 16384},
 };
 
+// The Granite Docling v2 preset a raw model name is the repository of, or
+// nullptr. A request that names one of these repositories through
+// VLM_PRESET_RAW asks for the same model the typed preset names.
+const PresetSpec* granite_docling_v2_by_repo(const std::string& model) {
+    for (const PresetSpec& spec : kPresets) {
+        if ((spec.preset == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M ||
+             spec.preset == vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_2B) &&
+            model == spec.model) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 const std::vector<PresetSpec>& all_presets() {
@@ -115,10 +129,20 @@ bool resolve_request(const vlmv1::ConvertOptions& options, std::string* model,
         if (model->empty()) {
             return false;
         }
-        *prompt = "Convert this page to DocTags.";
-        *format = vlmv1::RESPONSE_FORMAT_DOCTAGS;
-        stop->clear();
-        *max_tokens = 4096;
+        if (const PresetSpec* v2 = granite_docling_v2_by_repo(*model)) {
+            // The answer of a Granite Docling v2 model is DocLang whichever
+            // way the request named it. Read as DocTags it maps to page-sized
+            // text items and an empty table, and the page counts as converted.
+            *prompt = v2->prompt;
+            *format = v2->format;
+            stop->assign(v2->stop.begin(), v2->stop.end());
+            *max_tokens = v2->max_tokens;
+        } else {
+            *prompt = "Convert this page to DocTags.";
+            *format = vlmv1::RESPONSE_FORMAT_DOCTAGS;
+            stop->clear();
+            *max_tokens = 4096;
+        }
     } else {
         vlmv1::VlmPreset preset = options.preset() == vlmv1::VLM_PRESET_UNSPECIFIED
                                       ? vlmv1::VLM_PRESET_GRANITE_DOCLING_V2_500M

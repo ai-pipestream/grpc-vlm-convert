@@ -77,8 +77,12 @@ message ConvertOptions {
   string preset_raw = 2;
 
   // Response format the mapper should expect. Unspecified means the
-  // preset's default (DocTags for SmolDocling / Granite-Docling, markdown
-  // otherwise).
+  // preset's default (DocTags for SmolDocling / Granite-Docling, DocLang
+  // for Granite Docling v2, markdown otherwise). With VLM_PRESET_RAW it
+  // means DocTags, except when preset_raw is a Granite Docling v2
+  // repository (ibm-granite/granite-docling-v2-500m or -2b): that model
+  // answers DocLang however it is named, so the request takes the typed
+  // preset's prompt, format, stop strings and token budget.
   ResponseFormat response_format = 3;
 
   // Prompt override. Empty means the preset's default prompt.
