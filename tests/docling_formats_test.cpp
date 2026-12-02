@@ -771,6 +771,53 @@ void verify_doclang_rtl_text_is_kept() {
             "doclang: the <rtl> tag itself never reaches the text");
 }
 
+// The model sometimes closes a block with the wrong tag: a <text> ended by
+// </heading>. A closing tag that matches nothing open used to be dropped,
+// which left the <text> open to the end of the answer with every later
+// element nested inside it as an inline child.
+void verify_doclang_block_closed_by_the_wrong_tag() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const docv1::Document doc = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"51\"/><location value=\"314\"/>"
+        "<location value=\"96\"/><location value=\"323\"/>aaa bbb</heading>"
+        "<heading level=\"2\"><location value=\"51\"/><location value=\"324\"/>"
+        "<location value=\"65\"/><location value=\"327\"/>ccc ddd</heading>"
+        "<text><location value=\"51\"/><location value=\"332\"/><location value=\"84\"/>"
+        "<location value=\"335\"/>eee fff</text></doclang>",
+        page);
+    require(doc.texts_size() == 3 && doc.groups_size() == 0,
+            "doclang: three sibling items and no inline group, got " +
+                std::to_string(doc.texts_size()) + " texts and " +
+                std::to_string(doc.groups_size()) + " groups");
+    require(base(doc.texts(0)).text() == "aaa bbb" && doc.texts(1).has_section_header() &&
+                base(doc.texts(1)).text() == "ccc ddd" && base(doc.texts(2)).text() == "eee fff",
+            "doclang: each element keeps its own text and label");
+    require(doc.body().children_size() == 3,
+            "doclang: all three sit on the page, not inside the first, got " +
+                std::to_string(doc.body().children_size()));
+    require(near(base(doc.texts(2)).prov(0).bbox().t(), 332 * 1754.0 / 512),
+            "doclang: the later elements keep their own boxes");
+
+    // A stray inline closer is still dropped, and so is a block closer
+    // where no text block is open: neither ends anything.
+    const docv1::Document stray = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text>one</bold> two</text><list><ldiv/>first</text><ldiv/>second</list>"
+        "</doclang>",
+        page);
+    require(find_text(stray, "one two") != nullptr || (find_text(stray, "one") != nullptr &&
+                                                       find_text(stray, "two") != nullptr),
+            "doclang: a stray inline closer does not cut its text short");
+    int items = 0;
+    for (const auto& item : stray.texts()) {
+        items += item.has_list_item() ? 1 : 0;
+    }
+    require(items == 2 && find_text(stray, "first") != nullptr &&
+                find_text(stray, "second") != nullptr,
+            "doclang: a stray block closer inside a list ends nothing");
+}
+
 // The model sometimes writes a whole <rtl> element inside a CDATA section,
 // where it is character data: the caption read "<rtl>words</rtl>". Such a
 // run is the right-to-left run it spells; any other CDATA stays literal.
@@ -1024,6 +1071,7 @@ int main() {
         verify_doclang_table_without_cells_is_reported();
         verify_doclang_rtl_text_is_kept();
         verify_doclang_rtl_inside_cdata();
+        verify_doclang_block_closed_by_the_wrong_tag();
         verify_doclang_answer_without_closing_tag();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {

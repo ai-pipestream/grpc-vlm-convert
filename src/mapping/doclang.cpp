@@ -1180,8 +1180,12 @@ bool map_doclang(const std::string& text, const PageContext& page, docv1::Docume
         *error = "No <doclang> XML fragment found in VLM response.";
         return false;
     }
+    // The text blocks of a page stand side by side, so one closed with
+    // another's tag (a <text> ended by </heading>) is closed.
+    static constexpr std::string_view kTextBlocks[] = {"text",     "heading",     "caption",
+                                                       "footnote", "page_header", "page_footer"};
     const std::unique_ptr<MarkupNode> parsed =
-        parse_markup(lift_rtl_out_of_cdata(fragment->xml), MarkupMode::kXml);
+        parse_markup(lift_rtl_out_of_cdata(fragment->xml), MarkupMode::kXml, kTextBlocks);
     const MarkupNode* root = find_element(*parsed, "doclang");
     if (root == nullptr) {
         *error = "No <doclang> XML fragment found in VLM response.";
