@@ -634,6 +634,68 @@ void verify_doclang_located_captions_without_text() {
                 std::to_string(group.pictures(0).footnotes_size()) + ")");
 }
 
+// Inline runs of a located element have no location of their own. They
+// lie inside their host's region and must not claim the page (#46); both
+// models, 2026-12-01.
+void verify_doclang_inline_runs_keep_the_host_box() {
+    const vlm::mapping::PageContext page = page_context(1240, 1754);
+    const docv1::Document doc = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"45\"/><location value=\"210\"/>"
+        "<location value=\"246\"/><location value=\"231\"/>where "
+        "<formula>\\theta_{fus}</formula> are trainable.</text></doclang>",
+        page);
+    require(doc.texts_size() == 4,
+            "doclang: host and three inline runs, got " + std::to_string(doc.texts_size()));
+    const docv1::BoundingBox& host = base(doc.texts(0)).prov(0).bbox();
+    require(near(host.l(), 45 * 1240.0 / 512) && near(host.t(), 210 * 1754.0 / 512) &&
+                near(host.r(), 246 * 1240.0 / 512) && near(host.b(), 231 * 1754.0 / 512),
+            "doclang: the host keeps the model's box");
+    require(doc.texts(2).has_formula() && base(doc.texts(2)).text() == "\\theta_{fus}",
+            "doclang: the inline formula is a FORMULA item");
+    for (int i = 1; i < doc.texts_size(); i++) {
+        const docv1::BoundingBox& box = base(doc.texts(i)).prov(0).bbox();
+        require(near(box.l(), host.l()) && near(box.t(), host.t()) && near(box.r(), host.r()) &&
+                    near(box.b(), host.b()),
+                "doclang: inline run " + std::to_string(i) +
+                    " carries its host's box, not the page (l=" + std::to_string(box.l()) +
+                    " r=" + std::to_string(box.r()) + ")");
+    }
+
+    // Formatting runs and a located list item's inline content, the same.
+    const docv1::Document styled = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text><location value=\"10\"/><location value=\"10\"/>"
+        "<location value=\"100\"/><location value=\"20\"/>plain <bold>strong</bold> tail"
+        "</text><list><ldiv/><location value=\"10\"/><location value=\"30\"/>"
+        "<location value=\"100\"/><location value=\"40\"/>item "
+        "<italic>slanted</italic> end</list></doclang>",
+        page);
+    for (const char* run : {"plain", "strong", "tail"}) {
+        const docv1::TextItemBase* item = find_text(styled, run);
+        require(item != nullptr && item->prov_size() == 1 &&
+                    near(item->prov(0).bbox().r(), 100 * 1240.0 / 512) &&
+                    near(item->prov(0).bbox().b(), 20 * 1754.0 / 512),
+                std::string("doclang: run \"") + run + "\" sits in its text's box");
+    }
+    for (const char* run : {"slanted", "end"}) {
+        const docv1::TextItemBase* item = find_text(styled, run);
+        require(item != nullptr && item->prov_size() == 1 &&
+                    near(item->prov(0).bbox().t(), 30 * 1754.0 / 512) &&
+                    near(item->prov(0).bbox().b(), 40 * 1754.0 / 512),
+                std::string("doclang: run \"") + run + "\" sits in its list item's box");
+    }
+
+    // With no location anywhere the page is all there is to say.
+    const docv1::Document unlocated = map_or_fail(
+        vlmv1::RESPONSE_FORMAT_DOCLANG,
+        "<doclang><text>where <formula>x</formula> holds.</text></doclang>", page);
+    const docv1::TextItemBase* where = find_text(unlocated, "where");
+    require(where != nullptr && near(where->prov(0).bbox().r(), 1240) &&
+                near(where->prov(0).bbox().b(), 1754),
+            "doclang: an answer with no locations keeps the full-page box");
+}
+
 void verify_mineru2_unsupported() {
     docv1::Document doc;
     std::string error;
@@ -678,6 +740,7 @@ int main() {
         verify_dropped_content_is_reported();
         verify_doclang();
         verify_doclang_located_captions_without_text();
+        verify_doclang_inline_runs_keep_the_host_box();
         verify_mineru2_unsupported();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());

@@ -294,7 +294,7 @@ class DocLangBuilder {
             if (node->is_text()) {
                 const std::string text = trim(node->text);
                 if (!text.empty()) {
-                    w_.styled_text(docv1::DOC_ITEM_LABEL_TEXT, std::nullopt, text, formatting, "",
+                    w_.styled_text(docv1::DOC_ITEM_LABEL_TEXT, inline_box_, text, formatting, "",
                                    parent);
                 }
             } else if (kFormatTags.contains(node->tag)) {
@@ -334,8 +334,10 @@ class DocLangBuilder {
     Ref inline_host(const MarkupNode& el, Ref parent, docv1::DocItemLabel label) {
         const int texts_before = out_->texts_size();
         const int groups_before = out_->groups_size();
-        const Ref host = w_.styled_text(label, head_box(el), "", nullptr, "", parent);
+        const Box box = head_box(el);
+        const Ref host = w_.styled_text(label, box, "", nullptr, "", parent);
         const Ref group = w_.inline_group(host);
+        const InlineBox within(this, box);
         inline_runs(body_nodes(el), group, nullptr);
         layer_subtree(texts_before, groups_before, el);
         return host;
@@ -424,7 +426,12 @@ class DocLangBuilder {
             layer_subtree(texts_before, groups_before, el);
             return;
         }
-        const Box box = head_box(el);
+        // An inline element (a formula inside a located text) has no
+        // location of its own: it sits in its host's region.
+        Box box = head_box(el);
+        if (!box) {
+            box = inline_box_;
+        }
         docv1::Formatting formatting;
         bool formatted = false;
         const std::string text = text_with_formatting(el, &formatting, &formatted);
@@ -595,6 +602,7 @@ class DocLangBuilder {
             }
             const Ref item = w_.list_item(box, "", ordered, marker, group);
             const Ref inline_group = w_.inline_group(item);
+            const InlineBox within(this, box);
             inline_runs(content, inline_group, nullptr);
             return;
         }
@@ -931,6 +939,27 @@ class DocLangBuilder {
         }
     }
 
+    // While the inline content of a located element is written, its runs
+    // and inline children take that element's box: they carry no location
+    // of their own and lie inside its region, not across the page. An
+    // element with no box of its own leaves the enclosing one in place.
+    class InlineBox {
+      public:
+        InlineBox(DocLangBuilder* builder, const Box& box)
+            : builder_(builder), outer_(builder->inline_box_) {
+            if (box) {
+                builder_->inline_box_ = box;
+            }
+        }
+        ~InlineBox() { builder_->inline_box_ = outer_; }
+        InlineBox(const InlineBox&) = delete;
+        InlineBox& operator=(const InlineBox&) = delete;
+
+      private:
+        DocLangBuilder* builder_;
+        Box outer_;
+    };
+
     LayoutWriter& w_;
     const PageContext& page_;
     docv1::Document* out_;
@@ -938,6 +967,7 @@ class DocLangBuilder {
     double res_h_ = 512;
     int res_ = 512;
     std::optional<Ref> last_code_;
+    Box inline_box_;
 };
 
 // _DOCLANG_OPEN_RE then the first </doclang> after "<doclang".

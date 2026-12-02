@@ -325,7 +325,10 @@ reported, never dropped in silence:
 DocLang layout-only answers (tasks with `layout` and without `ocr`)
 locate elements and give them no text. A located heading, text, caption
 or float-group satellite with no text is kept as an item with its box and
-empty text, and a caption stays linked to its table or picture.
+empty text, and a caption stays linked to its table or picture. The runs
+of a located element's inline content (plain runs, formatting runs,
+inline formulas) carry no location of their own and take their host's
+box; the full-page box is for answers that give no locations at all.
 
 A Nemotron Parse double or triple pass crops at most 80 regions; a page
 with more reports the rest under
