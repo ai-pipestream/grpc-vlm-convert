@@ -701,21 +701,40 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                                   "page_no above 2147483647: " + std::to_string(image.page_no()));
             break;
         }
-        if (image.png().size() > config_.max_page_bytes) {
-            status = client_error(grpc::StatusCode::RESOURCE_EXHAUSTED,
-                                  "page PNG above the " +
-                                      std::to_string(config_.max_page_bytes) + " byte cap");
-            break;
-        }
-        if (!is_png(image.png())) {
-            status = client_error(grpc::StatusCode::INVALID_ARGUMENT,
-                                  "page bytes are not a PNG");
-            break;
-        }
         if (started.load() >= config_.max_pages) {
             status = client_error(grpc::StatusCode::RESOURCE_EXHAUSTED,
                                   "stream above the " + std::to_string(config_.max_pages) +
                                       " page cap");
+            break;
+        }
+        if (image.png().size() > config_.max_page_bytes) {
+            // A page above the byte cap fails alone: it is started and
+            // answered with a typed PageRaw, the endpoint never sees it,
+            // and the stream reads on, so one large scan does not take the
+            // document's other pages down. abort_on_error still ends the
+            // stream on it.
+            started++;
+            vlmv1::ConvertPagesResponse started_event;
+            started_event.mutable_page_started()->set_page_no(image.page_no());
+            events.push(std::move(started_event));
+            vlmv1::ConvertPagesResponse failed_event;
+            auto* raw = failed_event.mutable_page_raw();
+            raw->set_page_no(image.page_no());
+            raw->set_error_code(vlmv1::PAGE_ERROR_CODE_PAGE_TOO_LARGE);
+            raw->set_error("page PNG of " + std::to_string(image.png().size()) +
+                           " bytes is above the " + std::to_string(config_.max_page_bytes) +
+                           " byte cap (GRPC_VLM_MAX_PAGE_BYTES); send a smaller raster");
+            page_failed++;
+            pages_finished++;
+            events.push(std::move(failed_event));
+            if (options.abort_on_error()) {
+                halt = true;
+            }
+            continue;
+        }
+        if (!is_png(image.png())) {
+            status = client_error(grpc::StatusCode::INVALID_ARGUMENT,
+                                  "page bytes are not a PNG");
             break;
         }
 
