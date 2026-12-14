@@ -123,11 +123,13 @@ bool endpoint_failure(vlmv1::PageErrorCode code) {
 }
 
 // True for the stop reasons that mean the model did not finish its answer:
-// cut at max_tokens, ended by the endpoint's content filter, or ended by an
-// inference error. An answer with any of these is a short page.
+// cut at max_tokens, ended by the endpoint's content filter, stopped by the
+// engine's repetition detection (docling #5621), or ended by an inference
+// error. An answer with any of these is a short page.
 bool generation_cut_short(docv1::VlmStopReason reason) {
     return reason == docv1::VLM_STOP_REASON_LENGTH ||
            reason == docv1::VLM_STOP_REASON_CONTENT_FILTERED ||
+           reason == docv1::VLM_STOP_REASON_REPETITION ||
            reason == docv1::VLM_STOP_REASON_INFERENCE_ERROR;
 }
 
@@ -456,6 +458,10 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 page.generation.set_stop_reason(docv1::VLM_STOP_REASON_END_OF_SEQUENCE);
             } else if (reason == "content_filter") {
                 page.generation.set_stop_reason(docv1::VLM_STOP_REASON_CONTENT_FILTERED);
+            } else if (reason == "repetition") {
+                // vLLM ends a generation that keeps repeating with
+                // finish_reason "repetition" (docling #5621).
+                page.generation.set_stop_reason(docv1::VLM_STOP_REASON_REPETITION);
             } else if (reason == "inference_error") {
                 page.generation.set_stop_reason(docv1::VLM_STOP_REASON_INFERENCE_ERROR);
             }

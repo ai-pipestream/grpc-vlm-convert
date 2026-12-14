@@ -72,7 +72,8 @@ std::string base64_decode(const std::string& encoded) {
 //   BLANKREPLY → an empty answer
 //   else    → canned DocTags naming the marker
 // How the answer stopped follows the marker too: CUTOFF → "length" (cut at
-// max_tokens), FILTERED → "content_filter", else "stop". NOMODEL leaves
+// max_tokens), FILTERED → "content_filter", REPEATED → "repetition" (vLLM's
+// repetition detection, docling #5621), else "stop". NOMODEL leaves
 // the "model" field out of the reply. An endpoint that picks the vision
 // route reports it: ROUTEFINE and ROUTECOARSE answer with that route,
 // ROUTEJUNK with a route that is not a boolean.
@@ -235,6 +236,7 @@ struct FakeVlm {
                  {{{"message", {{"role", "assistant"}, {"content", content}}},
                    {"finish_reason", png.contains("CUTOFF")     ? "length"
                                      : png.contains("FILTERED") ? "content_filter"
+                                     : png.contains("REPEATED") ? "repetition"
                                                                 : "stop"},
                    {"logprobs",
                     {{"content",
@@ -1322,6 +1324,40 @@ void verify_truncated_generation(const std::shared_ptr<grpc::Channel>& channel) 
             "a stream of whole answers counts no truncated page");
 }
 
+// vLLM ends a generation that keeps repeating with finish_reason
+// "repetition" (docling #5621). docling reports that page as a partial
+// conversion, like a length or content-filter stop, so here it is a short
+// page: typed stop reason REPETITION, the truncated-generation warning, and
+// a count in the trailer. The verbatim finish_reason stays beside it.
+void verify_repetition_stop_is_short_page(const std::shared_ptr<grpc::Channel>& channel) {
+    vlmv1::ConvertOptions options = doctags_options();
+    Collected out = convert(channel, options, {page(1, "PAGE1-REPEATED"), page(2, "PAGE2")});
+    require(out.status.ok(), "the stream ends OK: " + out.status.error_message());
+    require(out.documents.size() == 2 && out.raws.empty(), "both pages map");
+    for (const vlmv1::PageDocument& document : out.documents) {
+        if (document.page_no() == 2) {
+            require(document.warnings_size() == 0 &&
+                        document.generation().stop_reason() ==
+                            docv1::VLM_STOP_REASON_END_OF_SEQUENCE,
+                    "a page that ended on its own has no warning");
+            continue;
+        }
+        require(document.generation().finish_reason() == "repetition",
+                "the verbatim finish_reason is kept: " + document.generation().finish_reason());
+        require(document.generation().stop_reason() == docv1::VLM_STOP_REASON_REPETITION,
+                "finish_reason \"repetition\" is typed as VLM_STOP_REASON_REPETITION");
+        require(!document.generation().has_truncation(),
+                "the endpoint's repetition stop is not the streaming GenerationTruncation flag");
+        require(document.warnings_size() == 1 &&
+                    document.warnings(0).code() == vlmv1::PAGE_WARNING_CODE_GENERATION_TRUNCATED &&
+                    document.warnings(0).message().contains("repetition"),
+                "a repetition stop carries the truncated-generation warning");
+    }
+    require(out.complete.pages_ok() == 2 && out.complete.pages_truncated() == 1,
+            "the trailer counts the repetition stop as a truncated page: " +
+                std::to_string(out.complete.pages_truncated()));
+}
+
 // A DocLang answer cut off at max_tokens has no closing tag. It is still a
 // page: the elements that finished and the part of the last one that
 // arrived, with the cut said twice, once for the answer and once for the
@@ -2109,6 +2145,7 @@ int main() {
         verify_alternatives(server.channel, &fake);
         verify_page_warnings(server.channel);
         verify_truncated_generation(server.channel);
+        verify_repetition_stop_is_short_page(server.channel);
         verify_unreported_model_is_not_invented(server.channel);
         verify_unusable_layout_answers(server.channel);
         verify_page_errors_are_typed(server.channel);
