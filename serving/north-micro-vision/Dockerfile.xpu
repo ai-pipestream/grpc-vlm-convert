@@ -6,7 +6,7 @@
 # PyTorch XPU wheel index and brings its oneAPI runtime pieces via pip.
 # Pinned by digest: the tag moves with every llama.cpp release. Bump the
 # digest deliberately (docker buildx imagetools inspect the tag).
-FROM ghcr.io/ggml-org/llama.cpp:server-intel@sha256:d96128bc0e8c5b87de527918455e9001c930bbae10421c6a4e23bb583969dd68
+FROM ghcr.io/ggml-org/llama.cpp:server-intel@sha256:490e0007ff95ae79e028d1d16ad6573b34bf001ea3704275315685f064ff685c
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
