@@ -34,14 +34,19 @@ service VlmConvertService {
   //
   // Errors: no endpoint configured (and no per-request override) is
   // FAILED_PRECONDITION; an endpoint override the server does not allow
-  // is PERMISSION_DENIED; pages above the byte or page-count cap are
+  // is PERMISSION_DENIED; a stream above the page-count cap is
   // RESOURCE_EXHAUSTED; malformed input (missing options, non-PNG page
   // bytes, a page_no of zero or above 2147483647) is INVALID_ARGUMENT;
   // PDF input without a rasterizer built in is UNIMPLEMENTED. A stream
   // where no page converted and every page failed at the endpoint (it
   // could not be reached, it timed out, or it answered with an HTTP
   // error) ends UNAVAILABLE after its PageRaw events and its trailer:
-  // nothing was converted, and the status must not say otherwise.
+  // nothing was converted, and the status must not say otherwise. A page
+  // whose PNG is above the byte cap fails that page only: a PageRaw with
+  // PAGE_ERROR_CODE_PAGE_TOO_LARGE, and the stream goes on (or ends
+  // ABORTED when abort_on_error is set). A request message above the
+  // transport's 64 MiB receive limit never reaches that check: gRPC ends
+  // the stream RESOURCE_EXHAUSTED.
   rpc ConvertPages(stream ConvertPagesRequest) returns (stream ConvertPagesResponse);
 
   // Reports the server build, the configured endpoint's scheme, host and
@@ -617,6 +622,11 @@ enum PageErrorCode {
   // The server failed while converting the page, through no fault of the
   // page or the endpoint.
   PAGE_ERROR_CODE_INTERNAL = 7;
+  // The page's PNG is above the server's per-page byte cap
+  // (GetServiceInfoResponse.max_page_bytes), so it was never sent to the
+  // endpoint. Send a smaller raster: a model that tiles the page reads at
+  // most a few megapixels of it.
+  PAGE_ERROR_CODE_PAGE_TOO_LARGE = 8;
 }
 
 // The endpoint's own account of a call it refused or failed.
@@ -673,8 +683,8 @@ message GetServiceInfoResponse {
   repeated string raw_presets = 4;
   // Maximum pages in flight against the VLM per stream.
   uint32 concurrency = 5;
-  // Maximum accepted PNG size per page in bytes; larger pages fail with
-  // RESOURCE_EXHAUSTED.
+  // Maximum accepted PNG size per page in bytes; a larger page fails alone
+  // with a PageRaw carrying PAGE_ERROR_CODE_PAGE_TOO_LARGE.
   uint64 max_page_bytes = 6;
   // Maximum pages per stream; more pages fail with RESOURCE_EXHAUSTED.
   uint32 max_pages = 7;

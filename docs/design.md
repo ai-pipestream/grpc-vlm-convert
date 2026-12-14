@@ -577,7 +577,7 @@ decodes its whole raster to crop from it, up to 4 bytes per pixel (about
 
 A stream halts once nobody will receive its answers: the client
 cancelled or its deadline passed, the consumer stopped taking events, a
-page turned out bad (`INVALID_ARGUMENT`, `RESOURCE_EXHAUSTED`, ...), or
+page turned out bad (`INVALID_ARGUMENT`, the page-count cap, ...), or
 `abort_on_error` met a failed page. Queued pages are then skipped, calls
 in flight are cut, and nothing more is read.
 

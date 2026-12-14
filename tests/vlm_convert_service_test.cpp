@@ -1930,15 +1930,58 @@ void verify_no_endpoint() {
     server.stop();
 }
 
-void verify_page_byte_cap() {
+// A page above the byte cap fails alone (#55): it is started, answered
+// with a typed PageRaw, never sent to the endpoint, and the pages around
+// it still convert. abort_on_error still ends the stream on it.
+void verify_page_byte_cap(FakeVlm* fake) {
     vlm::Config config;
-    config.max_page_bytes = 16;
-    config.endpoint = "http://127.0.0.1:1";  // never reached: the cap fires first
+    config.max_page_bytes = 16;  // "PAGE1" fits, the long marker does not
+    config.endpoint = fake->endpoint();
     TestServer server(config);
-    vlmv1::ConvertOptions options;
-    Collected out = convert(server.channel, options, {page(1, "PAGE1-WELL-OVER-THE-CAP")});
+    const vlmv1::PageImage big = page(2, "PAGE2-WELL-OVER-THE-CAP");
+    require(big.png().size() > config.max_page_bytes &&
+                page(1, "PAGE1").png().size() <= config.max_page_bytes,
+            "the fixture pages straddle the cap");
+
+    const long calls_before = fake->calls.load();
+    Collected out =
+        convert(server.channel, doctags_options(), {page(1, "PAGE1"), big, page(3, "PAGE3")});
+    require(out.status.ok(), "an over-cap page does not end the stream: " +
+                                 out.status.error_message());
+    require(out.documents.size() == 2, "the pages around the over-cap page convert");
+    require(out.raws.size() == 1 && out.raws[0].page_no() == 2,
+            "the over-cap page gets a PageRaw");
+    const vlmv1::PageRaw& raw = out.raws[0];
+    require(raw.error_code() == vlmv1::PAGE_ERROR_CODE_PAGE_TOO_LARGE,
+            "the over-cap page's failure is typed");
+    require(raw.error().contains(std::to_string(big.png().size()) + " bytes") &&
+                raw.error().contains("16 byte cap"),
+            "the error names the page's size and the cap: " + raw.error());
+    require(raw.text().empty() && !raw.has_generation() && !raw.has_endpoint_error(),
+            "no model answer stands behind the over-cap page");
+    require(std::ranges::count(out.started, 2u) == 1, "the over-cap page is started once");
+    require(out.got_complete && out.complete_last, "the trailer closes the stream");
+    require(out.complete.pages_started() == 3 && out.complete.pages_ok() == 2 &&
+                out.complete.pages_failed() == 1,
+            "the trailer counts the over-cap page as started and failed");
+    require(fake->calls.load() - calls_before == 2, "the over-cap page never reached the model");
+
+    vlmv1::ConvertOptions abort_options = doctags_options();
+    abort_options.set_abort_on_error(true);
+    out = convert(server.channel, abort_options, {big, page(3, "PAGE3")});
+    require(out.status.error_code() == grpc::StatusCode::ABORTED,
+            "abort_on_error ends the stream on an over-cap page");
+    require(out.raws.size() == 1 &&
+                out.raws[0].error_code() == vlmv1::PAGE_ERROR_CODE_PAGE_TOO_LARGE,
+            "the aborted stream still names the over-cap page");
+
+    // An over-cap page cannot slip past the page-count cap.
+    config.max_pages = 1;
+    TestServer capped(config);
+    out = convert(capped.channel, doctags_options(), {page(1, "PAGE1"), big});
     require(out.status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED,
-            "over-cap page is RESOURCE_EXHAUSTED");
+            "an over-cap page past the page-count cap is RESOURCE_EXHAUSTED");
+    capped.stop();
     server.stop();
 }
 
@@ -2081,7 +2124,7 @@ int main() {
         verify_inflight_slot_covers_mapping(&fake);
         verify_failure_stops_dispatch(&fake);
         verify_no_endpoint();
-        verify_page_byte_cap();
+        verify_page_byte_cap(&fake);
         verify_page_crop_byte_cap(&fake);
         verify_service_info(server.channel, fake.endpoint());
 
