@@ -611,7 +611,8 @@ enum PageErrorCode {
   // retries included.
   PAGE_ERROR_CODE_TIMEOUT = 3;
   // The endpoint answered 200 with a body that is not a chat completion
-  // carrying message content.
+  // carrying message content or tool-call arguments, or whose message is
+  // a refusal.
   PAGE_ERROR_CODE_MALFORMED_RESPONSE = 4;
   // The model answered, but not in the response format asked for, so
   // nothing could be mapped. text holds the answer verbatim.
