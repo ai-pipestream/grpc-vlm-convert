@@ -111,7 +111,8 @@ bool nonempty(std::string_view text) { return !trimmed(text).empty(); }
 // #5091. A non-empty refusal is an inference error. Otherwise content
 // wins when it is a non-empty string; if content is missing or empty,
 // the first non-empty tool_calls[i].function.arguments string is used.
-// Returns false and sets result.error when neither yields an answer.
+// An empty content string is kept as an empty answer. Returns false
+// and sets result.error when content is missing and no arguments arrive.
 bool read_message_text(const nlohmann::json& message, VlmResult* result) {
     if (!message.is_object()) {
         result->error = "chat completion has no message content";
@@ -124,9 +125,11 @@ bool read_message_text(const nlohmann::json& message, VlmResult* result) {
             "The model refused: " + std::string(trimmed(refusal->get<std::string>()));
         return false;
     }
+    bool content_present = false;
     std::string generated;
     if (const auto content = message.find("content");
         content != message.end() && content->is_string()) {
+        content_present = true;
         generated = content->get<std::string>();
     }
     if (!nonempty(generated)) {
@@ -153,7 +156,10 @@ bool read_message_text(const nlohmann::json& message, VlmResult* result) {
             }
         }
     }
-    if (!nonempty(generated)) {
+    // An empty content string is still a chat completion: the mapper
+    // reports PAGE_WARNING_CODE_EMPTY_RESPONSE. Fail only when content
+    // itself is missing and no tool-call arguments arrived.
+    if (!nonempty(generated) && !content_present) {
         result->error = "chat completion has no message content";
         return false;
     }

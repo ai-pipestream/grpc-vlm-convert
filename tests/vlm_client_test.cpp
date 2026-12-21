@@ -470,18 +470,20 @@ void verify_response_reading(ScriptableVlm& fake) {
             "content wins over tool-call arguments: " + both.error);
 
     const std::string arguments = R"([{"text": "Extracted text", "type": "Title"}])";
-    fake.reply_with(
-        nlohmann::json{{"choices",
-                        {{{"message",
-                           {{"role", "assistant"},
-                            {"content", nullptr},
-                            {"tool_calls",
-                             {{{"id", "call_1"},
-                               {"type", "function"},
-                               {"function",
-                                {{"name", "markdown_no_bbox"}, {"arguments", arguments}}}}}}}}},
-                          {"finish_reason", "tool_calls"}}}}}
-            .dump());
+    nlohmann::json tool_reply;
+    tool_reply["choices"] = nlohmann::json::array();
+    tool_reply["choices"].push_back(
+        {{"finish_reason", "tool_calls"},
+         {"message",
+          {{"role", "assistant"},
+           {"content", nullptr},
+           {"tool_calls",
+            nlohmann::json::array(
+                {{{"id", "call_1"},
+                  {"type", "function"},
+                  {"function",
+                   {{"name", "markdown_no_bbox"}, {"arguments", arguments}}}}})}}}});
+    fake.reply_with(tool_reply.dump());
     vlm::VlmResult tools = vlm::generate(call_to(fake.endpoint()));
     require(tools.ok && tools.text == arguments,
             "missing content falls back to tool-call arguments: " + tools.error);
@@ -502,6 +504,11 @@ void verify_response_reading(ScriptableVlm& fake) {
             "the refusal error names the refusal text: " + refused.error);
     require(refused.text.empty(), "a refusal yields no page text");
 
+    fake.reply_with(R"({"choices":[{"message":{"role":"assistant","content":""}}]})");
+    vlm::VlmResult blank = vlm::generate(call_to(fake.endpoint()));
+    require(blank.ok && blank.text.empty(),
+            "an empty content string is still an answer: " + blank.error);
+
     fake.reply_with(R"({"choices":[{"message":{"role":"assistant","content":null}}]})");
     vlm::VlmResult empty = vlm::generate(call_to(fake.endpoint()));
     require(!empty.ok && empty.failure == VlmFailure::kMalformedResponse &&
@@ -509,10 +516,10 @@ void verify_response_reading(ScriptableVlm& fake) {
             "a message with neither content nor tool-call arguments fails: " + empty.error);
 
     fake.reply_with(
-        R"({"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"arguments":""}}]}}]})");
-    vlm::VlmResult blank = vlm::generate(call_to(fake.endpoint()));
-    require(!blank.ok && blank.error.contains("no message content"),
-            "empty content and empty tool-call arguments fail: " + blank.error);
+        R"({"choices":[{"message":{"role":"assistant","tool_calls":[{"function":{"arguments":""}}]}}]})");
+    vlm::VlmResult no_args = vlm::generate(call_to(fake.endpoint()));
+    require(!no_args.ok && no_args.error.contains("no message content"),
+            "missing content and empty tool-call arguments fail: " + no_args.error);
 
     fake.reply_with("");
 }

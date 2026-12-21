@@ -537,8 +537,9 @@ surfaces as a failed `PageRaw` after 6 attempts total. A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
 is an inference error that names the refusal text; otherwise a non-empty
 `choices[0].message.content` is the answer; otherwise the first non-empty
-`choices[0].message.tool_calls[i].function.arguments` string is. The page
-fails as `MALFORMED_RESPONSE` only when neither content nor tool-call
+`choices[0].message.tool_calls[i].function.arguments` string is. An empty
+content string stays an empty answer. The page fails as
+`MALFORMED_RESPONSE` only when content is missing and no tool-call
 arguments are present. The configured
 timeout (`GRPC_VLM_VLM_TIMEOUT_SECONDS`) is one wall-clock budget for
 the whole call: attempts and backoff sleeps all spend from it, and an
