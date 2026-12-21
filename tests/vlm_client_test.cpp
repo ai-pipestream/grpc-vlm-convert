@@ -60,6 +60,16 @@ struct ScriptableVlm {
     int refusal_status = 400;
     std::string refusal_body;
     std::string refusal_type = "application/json";
+    // When set, a 200 carries this body instead of the canned completion,
+    // so response-reading cases can send tool calls, refusals, and empty
+    // messages.
+    std::mutex custom_mutex;
+    std::string custom_200;
+
+    void reply_with(std::string body) {
+        std::lock_guard<std::mutex> lock(custom_mutex);
+        custom_200 = std::move(body);
+    }
 
     void refuse_with(int status, std::string body, std::string type = "application/json") {
         std::lock_guard<std::mutex> lock(refusal_mutex);
@@ -106,6 +116,13 @@ struct ScriptableVlm {
             if (garbage_200.load()) {
                 response.set_content("not json at all", "text/plain");
                 return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(custom_mutex);
+                if (!custom_200.empty()) {
+                    response.set_content(custom_200, "application/json");
+                    return;
+                }
             }
             nlohmann::json reply = {
                 {"choices",
@@ -433,6 +450,80 @@ void verify_budget_and_cancellation(ScriptableVlm& fake) {
     }
 }
 
+// Docling #5091: read content, else the first non-empty tool-call
+// arguments; a refusal is an error; neither content nor arguments is
+// the empty-response failure.
+void verify_response_reading(ScriptableVlm& fake) {
+    using vlm::VlmFailure;
+
+    fake.reply_with(
+        R"({"choices":[{"message":{"role":"assistant","content":"<doctag>page</doctag>"}}]})");
+    vlm::VlmResult content = vlm::generate(call_to(fake.endpoint()));
+    require(content.ok && content.failure == VlmFailure::kNone &&
+                content.text == "<doctag>page</doctag>",
+            "normal message.content is the answer: " + content.error);
+
+    fake.reply_with(
+        R"({"choices":[{"message":{"role":"assistant","content":"Content answer","tool_calls":[{"function":{"name":"parse","arguments":"{\"text\":\"Tool answer\"}"}}]}}]})");
+    vlm::VlmResult both = vlm::generate(call_to(fake.endpoint()));
+    require(both.ok && both.text == "Content answer",
+            "content wins over tool-call arguments: " + both.error);
+
+    const std::string arguments = R"([{"text": "Extracted text", "type": "Title"}])";
+    nlohmann::json tool_reply;
+    tool_reply["choices"] = nlohmann::json::array();
+    tool_reply["choices"].push_back(
+        {{"finish_reason", "tool_calls"},
+         {"message",
+          {{"role", "assistant"},
+           {"content", nullptr},
+           {"tool_calls",
+            nlohmann::json::array(
+                {{{"id", "call_1"},
+                  {"type", "function"},
+                  {"function",
+                   {{"name", "markdown_no_bbox"}, {"arguments", arguments}}}}})}}}});
+    fake.reply_with(tool_reply.dump());
+    vlm::VlmResult tools = vlm::generate(call_to(fake.endpoint()));
+    require(tools.ok && tools.text == arguments,
+            "missing content falls back to tool-call arguments: " + tools.error);
+
+    fake.reply_with(
+        R"({"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"arguments":" "}},{"function":{"arguments":"{\"text\":\"Second call\"}"}}]},"finish_reason":"tool_calls"}]})");
+    vlm::VlmResult second = vlm::generate(call_to(fake.endpoint()));
+    require(second.ok && second.text == "{\"text\":\"Second call\"}",
+            "empty content uses the first non-empty tool-call arguments: " + second.error);
+
+    fake.reply_with(
+        R"({"choices":[{"message":{"role":"assistant","content":null,"refusal":"I cannot help with that."}}]})");
+    vlm::VlmResult refused = vlm::generate(call_to(fake.endpoint()));
+    require(!refused.ok && refused.failure == VlmFailure::kMalformedResponse,
+            "a refusal is an inference error: " + refused.error);
+    require(refused.error.contains("The model refused:") &&
+                refused.error.contains("I cannot help with that."),
+            "the refusal error names the refusal text: " + refused.error);
+    require(refused.text.empty(), "a refusal yields no page text");
+
+    fake.reply_with(R"({"choices":[{"message":{"role":"assistant","content":""}}]})");
+    vlm::VlmResult blank = vlm::generate(call_to(fake.endpoint()));
+    require(blank.ok && blank.text.empty(),
+            "an empty content string is still an answer: " + blank.error);
+
+    fake.reply_with(R"({"choices":[{"message":{"role":"assistant","content":null}}]})");
+    vlm::VlmResult empty = vlm::generate(call_to(fake.endpoint()));
+    require(!empty.ok && empty.failure == VlmFailure::kMalformedResponse &&
+                empty.error.contains("no message content"),
+            "a message with neither content nor tool-call arguments fails: " + empty.error);
+
+    fake.reply_with(
+        R"({"choices":[{"message":{"role":"assistant","tool_calls":[{"function":{"arguments":""}}]}}]})");
+    vlm::VlmResult no_args = vlm::generate(call_to(fake.endpoint()));
+    require(!no_args.ok && no_args.error.contains("no message content"),
+            "missing content and empty tool-call arguments fail: " + no_args.error);
+
+    fake.reply_with("");
+}
+
 }  // namespace
 
 int main() {
@@ -710,6 +801,7 @@ int main() {
 
         verify_failures_are_typed(fake);
         verify_budget_and_cancellation(fake);
+        verify_response_reading(fake);
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
         fake.stop();

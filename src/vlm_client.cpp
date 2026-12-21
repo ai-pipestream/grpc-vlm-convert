@@ -105,6 +105,68 @@ std::string_view trimmed(std::string_view text) {
     return text.substr(first, text.find_last_not_of(kSpace) - first + 1);
 }
 
+bool nonempty(std::string_view text) { return !trimmed(text).empty(); }
+
+// Reads the model's answer from choices[0].message, matching docling
+// #5091. A non-empty refusal is an inference error. Otherwise content
+// wins when it is a non-empty string; if content is missing or empty,
+// the first non-empty tool_calls[i].function.arguments string is used.
+// An empty content string is kept as an empty answer. Returns false
+// and sets result.error when content is missing and no arguments arrive.
+bool read_message_text(const nlohmann::json& message, VlmResult* result) {
+    if (!message.is_object()) {
+        result->error = "chat completion has no message content";
+        return false;
+    }
+    if (const auto refusal = message.find("refusal");
+        refusal != message.end() && refusal->is_string() &&
+        nonempty(refusal->get<std::string>())) {
+        result->error =
+            "The model refused: " + std::string(trimmed(refusal->get<std::string>()));
+        return false;
+    }
+    bool content_present = false;
+    std::string generated;
+    if (const auto content = message.find("content");
+        content != message.end() && content->is_string()) {
+        content_present = true;
+        generated = content->get<std::string>();
+    }
+    if (!nonempty(generated)) {
+        generated.clear();
+        if (const auto calls = message.find("tool_calls");
+            calls != message.end() && calls->is_array()) {
+            for (const auto& call : *calls) {
+                if (!call.is_object()) {
+                    continue;
+                }
+                const auto function = call.find("function");
+                if (function == call.end() || !function->is_object()) {
+                    continue;
+                }
+                const auto arguments = function->find("arguments");
+                if (arguments == function->end() || !arguments->is_string()) {
+                    continue;
+                }
+                std::string args = arguments->get<std::string>();
+                if (nonempty(args)) {
+                    generated = std::move(args);
+                    break;
+                }
+            }
+        }
+    }
+    // An empty content string is still a chat completion: the mapper
+    // reports PAGE_WARNING_CODE_EMPTY_RESPONSE. Fail only when content
+    // itself is missing and no tool-call arguments arrived.
+    if (!nonempty(generated) && !content_present) {
+        result->error = "chat completion has no message content";
+        return false;
+    }
+    result->text = std::move(generated);
+    return true;
+}
+
 // Reads what an endpoint said in a reply that is not a 200 into the
 // result's endpoint_message and endpoint_type. The shapes, in the order
 // tried: the OpenAI error object ({"error": {"message", "type"}}, also
@@ -650,13 +712,13 @@ VlmResult generate(const VlmCall& call) {
     }
     const auto& choices = *choices_entry;
     if (!choices.is_array() || choices.empty() || !choices[0].is_object() ||
-        !choices[0].contains("message") || !choices[0]["message"].is_object() ||
-        !choices[0]["message"].contains("content") ||
-        !choices[0]["message"]["content"].is_string()) {
-        result.error = "chat completion has no message content";
+        !choices[0].contains("message") ||
+        !read_message_text(choices[0]["message"], &result)) {
+        if (result.error.empty()) {
+            result.error = "chat completion has no message content";
+        }
         return result;
     }
-    result.text = choices[0]["message"]["content"].get<std::string>();
 
     // Generation facts: how the answer terminated, which model produced
     // it, and what it cost. All optional on the wire, all recorded when

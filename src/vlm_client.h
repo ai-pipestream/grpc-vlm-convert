@@ -103,7 +103,8 @@ enum class VlmFailure {
     kUnreachable,
     // The endpoint answered with a status other than 200.
     kHttpStatus,
-    // A 200 whose body is not a chat completion with message content.
+    // A 200 whose body is not a chat completion with message content or
+    // tool-call arguments, or whose message is a refusal.
     kMalformedResponse,
 };
 
@@ -112,7 +113,9 @@ struct VlmResult {
     // True when the endpoint answered 200 with a parseable chat
     // completion; false means failure says why and error says it in words.
     bool ok = false;
-    // choices[0].message.content when ok.
+    // The model's answer when ok: choices[0].message.content when that
+    // string is non-empty, otherwise the first non-empty
+    // choices[0].message.tool_calls[i].function.arguments.
     std::string text;
     // Failure detail when !ok.
     std::string error;

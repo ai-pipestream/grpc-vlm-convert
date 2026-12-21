@@ -90,7 +90,7 @@ A `PageRaw` says why its page failed twice: `error` in words, and
 | `ENDPOINT_UNREACHABLE` | no connection to the endpoint could be made or kept |
 | `ENDPOINT_HTTP_ERROR` | the endpoint answered with a status other than 200 |
 | `TIMEOUT` | the call outlived the per-page budget |
-| `MALFORMED_RESPONSE` | a 200 that is not a chat completion with content |
+| `MALFORMED_RESPONSE` | a 200 that is not a chat completion with content or tool-call arguments, or a model refusal |
 | `UNMAPPABLE_OUTPUT` | the model answered outside the format asked for (`text` holds it) |
 | `INVALID_PAGE` | the page names no size and its PNG header gives none |
 | `INTERNAL` | this server failed while converting it |
@@ -533,7 +533,14 @@ exponential backoff (100 ms base: 0.1 s, 0.2 s, 0.4 s, ...) on HTTP
 429/500/502/503/504 and on connect-level transport failures (connection
 refused while the VLM server starts). Other statuses, and 200s that do
 not parse, fail without a retry, so a persistently failing page
-surfaces as a failed `PageRaw` after 6 attempts total. The configured
+surfaces as a failed `PageRaw` after 6 attempts total. A 200 is read
+the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
+is an inference error that names the refusal text; otherwise a non-empty
+`choices[0].message.content` is the answer; otherwise the first non-empty
+`choices[0].message.tool_calls[i].function.arguments` string is. An empty
+content string stays an empty answer. The page fails as
+`MALFORMED_RESPONSE` only when content is missing and no tool-call
+arguments are present. The configured
 timeout (`GRPC_VLM_VLM_TIMEOUT_SECONDS`) is one wall-clock budget for
 the whole call: attempts and backoff sleeps all spend from it, and an
 endpoint that drips a byte at a time cannot stretch it (httplib's
