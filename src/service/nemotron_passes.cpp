@@ -1,8 +1,9 @@
 #include "nemotron_passes.h"
 
 #include <algorithm>
-#include <atomic>
+#include <cstdint>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <thread>
@@ -153,13 +154,25 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
         return finished(std::move(result), std::move(shortfall));
     }
 
+    const auto later_call = [&](Stage stage) {
+        VlmCall call = stage_call(page, stage);
+        call.retry = passes.later_retry.value_or(page.retry);
+        return call;
+    };
+    const auto note_endpoint = [&result](const VlmResult& answer) {
+        if (answer.endpoint_down && !result.endpoint_down) {
+            result.endpoint_down = true;
+            result.error = answer.error;
+        }
+    };
     std::optional<std::string> detection;
     if (passes.triple) {
-        const VlmResult detected = run({stage_call(page, Stage::kDetection)}).at(0);
+        const VlmResult detected = run({later_call(Stage::kDetection)}).at(0);
         if (detected.cancelled) {
             return cancelled();
         }
         add_usage(&result, detected);
+        note_endpoint(detected);
         // A failed detector must not turn the triple pass into a double.
         if (!complete(detected)) {
             return finished(std::move(result), "the detection call failed (" +
@@ -199,7 +212,7 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
                 failed++;
                 continue;
             }
-            VlmCall call = stage_call(page, Stage::kCrop);
+            VlmCall call = later_call(Stage::kCrop);
             call.png = images[i];
             calls.push_back(std::move(call));
             sent.push_back(start + i);
@@ -214,6 +227,7 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
                 return cancelled();
             }
             add_usage(&result, answer);
+            note_endpoint(answer);
             if (!complete(answer)) {
                 failed++;
                 continue;
@@ -222,6 +236,10 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
                  mapping::remap_nemotron_crop(answer.text, crops[sent[i]])) {
                 candidates.push_back(std::move(block));
             }
+        }
+        if (result.endpoint_down) {
+            failed += crops.size() - end;  // Not tried.
+            break;
         }
     }
     std::string merged = mapping::merge_nemotron_crops(result.text, candidates);
@@ -239,6 +257,9 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
     if (failed > 0) {
         shortfall = std::to_string(failed) + " of " + std::to_string(crops.size()) +
                     " region crops failed; those regions keep the page pass text";
+        if (result.endpoint_down) {
+            shortfall += " (the endpoint was down: " + result.error + ")";
+        }
     }
     if (over_cap > 0) {
         if (!shortfall.empty()) {
@@ -261,14 +282,36 @@ std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budge
         }
         extra.push_back(std::move(slot));
     }
-    std::atomic<size_t> next{0};
+    std::mutex mutex;
+    size_t next = 0;
+    // As in EndpointWatch: a call that finds the endpoint down is right,
+    // unless another one got a different result in the meantime.
+    uint64_t not_down = 0;
+    bool down = false;
     auto drain = [&] {
-        for (size_t i = next++; i < calls.size(); i = next++) {
+        for (;;) {
+            size_t i = 0;
+            uint64_t not_down_before = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (down || next == calls.size()) {
+                    return;
+                }
+                i = next++;
+                not_down_before = not_down;
+            }
             try {
                 results[i] = generate(calls[i]);
             } catch (const std::exception& error) {
                 // A throw out of a helper thread would end the process.
                 results[i].error = std::string("VLM call failed: ") + error.what();
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!results[i].endpoint_down) {
+                not_down++;
+                down = false;
+            } else if (not_down_before == not_down) {
+                down = true;
             }
         }
     };
@@ -280,6 +323,17 @@ std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budge
     drain();
     for (std::thread& helper : helpers) {
         helper.join();
+    }
+    if (!down) {
+        // One that was refused by a busy endpoint says nothing about it.
+        for (VlmResult& result : results) {
+            result.endpoint_down = false;
+        }
+    }
+    for (size_t i = next; i < calls.size(); i++) {
+        results[i].endpoint_down = true;
+        results[i].failure = VlmFailure::kUnreachable;
+        results[i].error = "not tried, because the endpoint was down for the calls before";
     }
     return results;
 }

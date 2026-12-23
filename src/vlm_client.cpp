@@ -639,7 +639,8 @@ VlmResult generate(const VlmCall& call) {
                                    [&guard](size_t, size_t) { return !guard.tripped(); });
             guard.watch(nullptr);
         }
-        result.endpoint_down = false;
+        result.endpoint_down = response ? down_status(response->status)
+                                        : retryable_transport(response.error());
         // An answer that made it in is used even if the budget ran out
         // while it arrived.
         if (response && response->status == 200) {
@@ -648,8 +649,6 @@ VlmResult generate(const VlmCall& call) {
         if (guard.tripped()) {
             break;
         }
-        result.endpoint_down = response ? down_status(response->status)
-                                        : retryable_transport(response.error());
         const bool retryable = response ? retryable_status(response->status)
                                         : retryable_transport(response.error());
         if (!retryable || retries >= policy.max_retries) {
@@ -663,13 +662,13 @@ VlmResult generate(const VlmCall& call) {
                                                  response->get_header_value("Date"),
                                                  std::chrono::system_clock::now());
             if (asked) {
-                if (*asked >= guard.remaining()) {
+                delay = std::max<std::chrono::milliseconds>(*asked, policy.base);
+                if (delay >= guard.remaining()) {
                     // The retry could never be sent: fail now instead of
                     // holding the page's slot until the budget ends.
                     too_long = asked;
                     break;
                 }
-                delay = std::max<std::chrono::milliseconds>(*asked, policy.base);
             }
         }
         retries++;
@@ -720,8 +719,8 @@ VlmResult generate(const VlmCall& call) {
         }
         if (too_long) {
             result.error += " (it asked for a retry after " + std::to_string(too_long->count()) +
-                            " s, past the call's " + std::to_string(call.timeout_seconds) +
-                            " s budget)";
+                            " s, past what is left of the call's " +
+                            std::to_string(call.timeout_seconds) + " s budget)";
         }
         return result;
     }

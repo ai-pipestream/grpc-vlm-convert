@@ -24,6 +24,9 @@ struct NemotronPasses {
     bool union_regions = true;
     // Crop calls sent together.
     size_t crop_batch_size = 8;
+    // The retries of every call after the page call, when they are not the
+    // page call's own.
+    std::optional<RetryPolicy> later_retry = std::nullopt;
 };
 
 // The passes a request asks for, nullopt for the single pass. When the
@@ -48,7 +51,9 @@ using CallBatch = std::function<std::vector<VlmResult>(const std::vector<VlmCall
 struct NemotronPassResult {
     // The page call's result with the crops merged into its text and the
     // token usage of every call summed. It carries no logprobs or
-    // alternates: the merged text is not one the model generated.
+    // alternates: the merged text is not one the model generated. When a
+    // later call found the endpoint down, `endpoint_down` is set although
+    // the page call is ok, and `error` is that call's.
     VlmResult result;
     // Why some regions kept their page pass text although a pass was
     // asked for (a detection or crop call that failed, or a raster that
@@ -73,7 +78,9 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
 // A CallBatch for the service: the first call runs on the slot the page
 // already holds, and up to one more call per in-flight slot that is free
 // right now runs beside it. It never waits for a slot, so a busy server
-// runs a page's crops one at a time instead of stalling.
+// runs a page's crops one at a time instead of stalling. Once a call finds
+// the endpoint down and none beside it got another result, the calls after
+// it are not made; only then does a result keep its `endpoint_down`.
 std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budget& slots);
 
 }  // namespace vlm

@@ -6,9 +6,11 @@
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <httplib.h>
@@ -318,6 +320,9 @@ struct StageEndpoint {
     std::thread thread;
     int port = 0;
     std::string page_text = kPageText;
+    // Says from the stage and the number of the request, from 1, whether
+    // it is answered 503.
+    std::function<bool(const std::string& stage, size_t request)> down;
     std::mutex mutex;
     std::vector<nlohmann::json> bodies;
     std::atomic<int> open{0};
@@ -337,6 +342,15 @@ struct StageEndpoint {
                 bodies.push_back(body);
             }
             const bool crop = body.value("temperature", 0.0) == 0.1;
+            const bool detection = body.value("max_tokens", 0) == 4096;
+            if (down) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (down(crop ? "crop" : detection ? "detection" : "page", bodies.size())) {
+                    response.status = 503;
+                    open--;
+                    return;
+                }
+            }
             const nlohmann::json reply = {
                 {"choices",
                  {{{"message", {{"content", crop ? kCropText : page_text}}},
@@ -408,6 +422,109 @@ vlmv1::PageDocument convert_double_pass(vlm::VlmConvertServiceImpl& service) {
         service, nemotron_options(vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE), gray_page(1000, 800));
     require(event.has_page_document(), "double pass: the page maps");
     return event.page_document();
+}
+
+// `count` pages, each a double or triple pass, through the service one after
+// another; returns every page's final event.
+std::vector<vlmv1::ConvertPagesResponse> convert_pages(
+    vlm::VlmConvertServiceImpl& service, vlmv1::NemotronParsePasses passes, uint32_t count,
+    std::chrono::milliseconds pause = {}) {
+    uint32_t next = 0;
+    std::vector<vlmv1::ConvertPagesResponse> answers;
+    std::atomic<size_t> answered{0};
+    const grpc::Status status = service.ConvertPagesCore(
+        [&](vlmv1::ConvertPagesRequest* request) {
+            request->Clear();
+            if (next == 0) {
+                *request->mutable_options() = nemotron_options(passes);
+            } else if (next <= count) {
+                while (answered.load() < next - 1) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (next > 1) {
+                    std::this_thread::sleep_for(pause);
+                }
+                *request->mutable_page_image() = gray_page(1000, 800);
+                request->mutable_page_image()->set_page_no(next);
+            } else {
+                return false;
+            }
+            next++;
+            return true;
+        },
+        [&](const vlmv1::ConvertPagesResponse& event) {
+            if (event.has_page_document() || event.has_page_raw()) {
+                answers.push_back(event);
+                answered++;
+            }
+            return true;
+        },
+        nullptr);
+    require(answers.size() == count, "every page is answered: " + std::to_string(answers.size()) +
+                                         ", " + status.error_message());
+    return answers;
+}
+
+vlm::Config dying_endpoint_config(const StageEndpoint& endpoint) {
+    vlm::Config config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(endpoint.port);
+    config.concurrency = 1;
+    config.max_inflight = 1;
+    config.retry = {.max_retries = 3,
+                    .base = std::chrono::milliseconds(1),
+                    .max = std::chrono::milliseconds(200)};
+    return config;
+}
+
+// An endpoint that dies between the page call and the crops costs one
+// call's retries, not one schedule for every crop and one for the page
+// after it.
+void verify_an_endpoint_that_dies_during_the_passes() {
+    for (const auto passes :
+         {vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE, vlmv1::NEMOTRON_PARSE_PASSES_TRIPLE}) {
+        StageEndpoint endpoint;
+        endpoint.page_text = kPageText;
+        for (const char* top : {"0.55", "0.7", "0.85"}) {
+            endpoint.page_text += std::string("\n<x_0.1><y_") + top + ">" + kPageTable +
+                                  "<x_0.6><y_0.95><class_Table>";
+        }
+        endpoint.down = [](const std::string&, size_t request) { return request > 1; };
+        endpoint.start();
+        vlm::Config config = dying_endpoint_config(endpoint);
+        config.retry.max = std::chrono::hours(1);
+        vlm::VlmConvertServiceImpl service(config);
+        const auto answers = convert_pages(service, passes, 3);
+        require(endpoint.bodies.size() == 1 + 4,
+                "the first call that fails is the last one tried: " +
+                    std::to_string(endpoint.bodies.size()));
+        require(answers[0].has_page_document() && answers[0].page_document().warnings_size() == 1,
+                "the page keeps its own text, with a warning");
+        require(answers[1].page_raw().error().contains("not tried") &&
+                    answers[2].page_raw().error().contains("HTTP 503"),
+                "the pages after it are not tried: " + answers[1].page_raw().error());
+    }
+}
+
+// The page that looks whether the endpoint is back makes one attempt for
+// its first call. Once that is answered, its other calls are retried.
+void verify_a_recovered_endpoint_gets_whole_retries() {
+    StageEndpoint endpoint;
+    bool detection_failed = false;
+    endpoint.down = [&](const std::string& stage, size_t request) {
+        if (request <= 4) {
+            return true;  // Page 1, with its retries.
+        }
+        return stage == "detection" && !std::exchange(detection_failed, true);
+    };
+    endpoint.start();
+    const vlm::Config config = dying_endpoint_config(endpoint);
+    vlm::VlmConvertServiceImpl service(config);
+    const auto answers = convert_pages(service, vlmv1::NEMOTRON_PARSE_PASSES_TRIPLE, 2,
+                                       std::chrono::milliseconds(300));
+    require(answers[0].has_page_raw() && answers[1].has_page_document(),
+            "the page after the endpoint came back converts");
+    require(detection_failed && answers[1].page_document().warnings_size() == 0,
+            "a detection call that is refused once is tried again");
 }
 
 void verify_service_runs_the_passes() {
@@ -535,6 +652,8 @@ int main() {
         verify_merge_reports_what_it_reads_past();
         verify_options();
         verify_service_runs_the_passes();
+        verify_an_endpoint_that_dies_during_the_passes();
+        verify_a_recovered_endpoint_gets_whole_retries();
         verify_crops_stay_within_the_inflight_cap();
         verify_single_pass_matches_docling();
         verify_page_size_from_png_header();

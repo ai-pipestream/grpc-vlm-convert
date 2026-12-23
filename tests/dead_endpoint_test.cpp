@@ -3,8 +3,10 @@
 // call, and an endpoint that is busy or comes back is not taken for a dead
 // one.
 
+#include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <print>
 #include <string>
 #include <thread>
@@ -152,8 +154,8 @@ void verify_open_stream_and_recovery(FakeVlm* fake) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     send(page(3, "FAIL3"));
     read_until(3);
-    require(fake->calls.load() <= 4 + 1 + 1, "a page that looks again makes one attempt: " +
-                                                 std::to_string(fake->calls.load()));
+    require(fake->calls.load() == 4 + 1, "a page that looks again makes one attempt: " +
+                                             std::to_string(fake->calls.load()));
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
     send(page(4, "PAGE4"));
     send(page(5, "PAGE5"));
@@ -167,7 +169,49 @@ void verify_open_stream_and_recovery(FakeVlm* fake) {
     server.stop();
 }
 
+// Pages that wait for an in-flight slot learn what the page before them
+// found: they are not on their way to the endpoint yet.
+void verify_pages_that_wait_for_a_slot_are_not_tried(FakeVlm* fake) {
+    vlm::Config config = config_for(fake->endpoint(), 4);
+    config.max_inflight = 1;
+    TestServer server(config);
+    std::vector<vlmv1::PageImage> pages = ten_pages("FAIL");
+    fake->calls = 0;
+    Collected out = convert(server.channel, doctags_options(), pages);
+    require(fake->calls.load() == 4 && out.raws.size() == 10,
+            "one page finds the endpoint down for all: " + std::to_string(fake->calls.load()));
+
+    // Any one page may be the first to get the slot. The endpoint goes down
+    // after its answer.
+    std::atomic<bool> answered{false};
+    FakeVlm dies;
+    dies.start();
+    config.endpoint = dies.endpoint();
+    TestServer second(config);
+    dies.set_on_request([&] { dies.fail_all = answered.exchange(true); });
+    out = convert(second.channel, doctags_options(), ten_pages("PAGE"));
+    require(dies.calls.load() == 1 + 4 && out.documents.size() == 1 && out.raws.size() == 9,
+            "one page finds the endpoint down after an answer: " +
+                std::to_string(dies.calls.load()));
+    second.stop();
+    dies.stop();
+    server.stop();
+}
+
 // The watch on its own, where the order of events is exact.
+EndpointWatch::Ticket enter(EndpointWatch& watch, const std::function<bool()>& halted) {
+    for (;;) {
+        const EndpointWatch::Turn turn = watch.await_turn(halted);
+        if (turn == EndpointWatch::Turn::kHalted || turn == EndpointWatch::Turn::kSkip) {
+            return {turn};
+        }
+        const EndpointWatch::Ticket ticket = watch.enter();
+        if (ticket.admitted()) {
+            return ticket;
+        }
+    }
+}
+
 void verify_endpoint_watch() {
     using Turn = EndpointWatch::Turn;
     using Outcome = EndpointWatch::Outcome;
@@ -175,36 +219,36 @@ void verify_endpoint_watch() {
     const auto stopped = [] { return true; };
     {
         EndpointWatch watch(std::chrono::hours(1));
-        const auto first = watch.enter(running);
-        const auto second = watch.enter(running);
+        const auto first = enter(watch, running);
+        const auto second = enter(watch, running);
         require(first.turn == Turn::kTry && second.turn == Turn::kTry, "the first pages are tried");
         watch.leave(first, Outcome::kDown);
         // Waits for the second page, which finds the endpoint up.
         EndpointWatch::Ticket third;
-        std::jthread waiter([&] { third = watch.enter(running); });
+        std::jthread waiter([&] { third = enter(watch, running); });
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         watch.leave(second, Outcome::kNotDown);
         waiter.join();
         require(third.turn == Turn::kTry, "a page in flight can show that the endpoint is up");
-        const auto fourth = watch.enter(running);
+        const auto fourth = enter(watch, running);
         watch.leave(third, Outcome::kNotDown);
         watch.leave(fourth, Outcome::kDown);
-        const auto fifth = watch.enter(running);
+        const auto fifth = enter(watch, running);
         require(fifth.turn == Turn::kTry, "a result from the same time says the endpoint was up");
         watch.leave(fifth, Outcome::kDown);
-        require(watch.enter(running).turn == Turn::kSkip, "then it goes down");
-        require(watch.enter(stopped).turn == Turn::kHalted, "a stopped stream tries nothing");
+        require(enter(watch, running).turn == Turn::kSkip, "then it goes down");
+        require(enter(watch, stopped).turn == Turn::kHalted, "a stopped stream tries nothing");
     }
     {
         EndpointWatch watch(std::chrono::milliseconds(0));
-        const auto first = watch.enter(running);
-        const auto second = watch.enter(running);
+        const auto first = enter(watch, running);
+        const auto second = enter(watch, running);
         watch.leave(first, Outcome::kDown);
         watch.leave(second, Outcome::kNoCall);
-        const auto probe = watch.enter(running);
+        const auto probe = enter(watch, running);
         require(probe.turn == Turn::kTryOnce, "one page looks if the endpoint is back");
         watch.leave(probe, Outcome::kNotDown);
-        require(watch.enter(running).turn == Turn::kTry, "and then all are tried again");
+        require(enter(watch, running).turn == Turn::kTry, "and then all are tried again");
     }
 }
 
@@ -218,6 +262,7 @@ int main() {
     try {
         verify_endpoint_watch();
         verify_dead_endpoint_is_found_once(&fake);
+        verify_pages_that_wait_for_a_slot_are_not_tried(&fake);
         verify_any_other_result_keeps_the_stream_going(&fake);
         verify_a_busy_endpoint_is_not_dead();
         verify_open_stream_and_recovery(&fake);

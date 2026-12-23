@@ -1,7 +1,8 @@
 // Unit tests for the VLM HTTP client retry policy (8 retries, exponential
 // backoff, on 429/500/502/503/504 and connect-level transport failures)
-// against an in-process fake server that counts attempts. Backoff is pinned to zero where attempt counts are the
-// assertion; verify_retry_schedule measures the waits themselves.
+// against an in-process fake server that counts attempts. Backoff is pinned
+// to zero where attempt counts are the assertion; verify_retry_schedule
+// measures the waits themselves.
 
 #include <atomic>
 #include <chrono>
@@ -527,6 +528,15 @@ void verify_retry_schedule(ScriptableVlm& fake) {
                     waited.error.contains("budget"),
                 "the page says what the endpoint asked for: " + waited.error);
     }
+
+    // Nor for the base delay that a shorter one is raised to.
+    call.retry.base = call.retry.max = milliseconds(60000);
+    std::tie(waited, took) = run(100, "1");
+    require(waited.failure == vlm::VlmFailure::kHttpStatus && fake.attempts == 1 &&
+                took < milliseconds(4000),
+            "a base delay past the budget is not started: " + waited.error);
+    call.retry.base = milliseconds(20);
+    call.retry.max = milliseconds(50);
 
     // The schedule: 20 + 40 + 50 + 50 ms, then the call gives up.
     call.timeout_seconds = 30;

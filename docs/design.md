@@ -533,7 +533,7 @@ The HTTP client retries a page's VLM call up to 8 times
 transport failures (connection refused while the VLM server starts). A
 model that is loading needs far longer than a few quick retries, so the
 wait starts at 0.5 s and doubles up to 10 s, about 45 s in total. A reply's
-`Retry-After` (seconds, or an HTTP date read against the reply's own
+`Retry-After` (seconds, or an HTTP date in the form servers must send, read against the reply's own
 `Date`) replaces that wait, and is never shorter than the first one; when
 it does not fit what is left of the page's budget the page fails at once
 instead of holding its in-flight slot. Other statuses, and 200s that do
@@ -548,7 +548,11 @@ result, the endpoint is up. If none does, the next pages are answered
 without a call: a `PageRaw` with `PAGE_ERROR_CODE_ENDPOINT_UNREACHABLE`
 that says the page was not tried. Every `GRPC_VLM_RETRY_MAX_MS` one page
 makes a single attempt, and when that finds the endpoint up all pages are
-tried again. A call in flight is never cut for this. A 429, a 500, a
+tried again. A page that waits for an in-flight slot is not in flight yet:
+it learns what the others found before it calls. The later calls of a
+Nemotron double or triple pass follow the same rule: when one finds the
+endpoint down, the page's remaining crops are not tried and the page keeps
+the text it has, with the pass's warning. A call in flight is never cut for this. A 429, a 500, a
 refusal, a connection lost during a call or an answer that takes too long
 is not taken for a dead endpoint.
 

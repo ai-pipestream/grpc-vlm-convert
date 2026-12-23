@@ -215,6 +215,8 @@ void verify_range_validation() {
     require(rejects("GRPC_VLM_MAX_PAGE_CROP_BYTES", "1023"), "crop bytes below the minimum");
     require(rejects("GRPC_VLM_MAX_PAGE_CROP_BYTES", "3MiB"), "a crop byte cap with a unit");
     require(rejects("GRPC_VLM_MAX_PAGE_CROP_BYTES", "-1"), "a negative crop byte cap");
+    require(rejects("GRPC_VLM_MAX_RETRIES", "-18446744073709551615"),
+            "a negative number that wraps around to 1");
 
     // Boundary values pass.
     ::setenv("GRPC_VLM_MAX_PAGE_BYTES", "1024", 1);

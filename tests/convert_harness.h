@@ -74,6 +74,8 @@ struct FakeVlm {
     std::thread thread;
     int port = 0;
     std::atomic<long> calls{0};
+    // Answers every page as FAIL does.
+    std::atomic<bool> fail_all{false};
     // The most recent request body, for wire-level assertions (stop
     // strings, max_tokens). Guarded: the handler runs on the server
     // thread.
@@ -150,7 +152,7 @@ struct FakeVlm {
             if (png.contains("SLOW")) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
-            if (png.contains("FAIL")) {
+            if (fail_all || png.contains("FAIL")) {
                 response.status = 503;
                 response.set_content("{\"error\":\"model overloaded\"}", "application/json");
                 return;

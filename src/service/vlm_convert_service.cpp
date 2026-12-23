@@ -409,7 +409,6 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         page.source.set_version(GRPC_VLM_VERSION);
         job.call.png = page.png;
         job.call.cancelled = halted;
-        *endpoint = EndpointWatch::Outcome::kNotDown;
         VlmResult result;
         std::string shortfall;
         std::vector<vlmv1::PageWarning> pass_warnings;
@@ -427,6 +426,10 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         }
         if (result.endpoint_down) {
             *endpoint = EndpointWatch::Outcome::kDown;
+            std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
+            last_endpoint_failure = result.error;
+        } else {
+            *endpoint = EndpointWatch::Outcome::kNotDown;
         }
         if (result.cancelled) {
             return false;  // cut short because nobody is waiting for it
@@ -641,6 +644,28 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         }
     };
 
+    // Gets a page a slot and its turn at the endpoint. The slot comes first,
+    // so that a page that waits for one counts neither as in flight nor as
+    // having looked at the endpoint, and is given back while the page waits
+    // for others to tell whether the endpoint is down.
+    auto admit = [&](Lease* slot) -> EndpointWatch::Ticket {
+        for (;;) {
+            const EndpointWatch::Turn turn = endpoint_watch.await_turn(halted);
+            if (turn == EndpointWatch::Turn::kHalted || turn == EndpointWatch::Turn::kSkip) {
+                return {turn};
+            }
+            *slot = vlm_slots_.acquire(1, halted);
+            if (!*slot) {
+                return {EndpointWatch::Turn::kHalted};
+            }
+            const EndpointWatch::Ticket ticket = endpoint_watch.enter();
+            if (ticket.admitted()) {
+                return ticket;
+            }
+            slot->reset();
+        }
+    };
+
     std::vector<std::thread> workers;
     workers.reserve(concurrency);
     for (size_t i = 0; i < concurrency; i++) {
@@ -656,18 +681,6 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 if (halted()) {
                     continue;  // nobody wants this page any more
                 }
-                const EndpointWatch::Ticket ticket = endpoint_watch.enter(halted);
-                if (ticket.turn == EndpointWatch::Turn::kHalted) {
-                    continue;
-                }
-                if (ticket.turn == EndpointWatch::Turn::kSkip) {
-                    push_page(untried_page(job.image.page_no()));
-                    continue;
-                }
-                if (ticket.turn == EndpointWatch::Turn::kTryOnce) {
-                    job.call.retry.max_retries = 0;
-                }
-                auto endpoint_outcome = EndpointWatch::Outcome::kNoCall;
                 // Every page holds one of the process's in-flight slots
                 // from its VLM call until its event is queued, so all
                 // streams together never have more than
@@ -676,11 +689,23 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 // expensive half for memory: a DocTags page with pictures
                 // decodes its whole raster (up to 4 bytes per pixel, about
                 // 160 MB at the raster pixel cap) to crop from it.
-                Lease slot = vlm_slots_.acquire(1, halted);
-                if (!slot) {
-                    endpoint_watch.leave(ticket, endpoint_outcome);
-                    continue;  // the stream stopped while the page waited
+                Lease slot;
+                const EndpointWatch::Ticket ticket = admit(&slot);
+                if (ticket.turn == EndpointWatch::Turn::kSkip) {
+                    push_page(untried_page(job.image.page_no()));
                 }
+                if (!ticket.admitted()) {
+                    continue;  // or the stream stopped while the page waited
+                }
+                if (ticket.turn == EndpointWatch::Turn::kTryOnce) {
+                    // One attempt is for the first call only: when that is
+                    // answered the endpoint is up.
+                    if (job.nemotron) {
+                        job.nemotron->later_retry = job.call.retry;
+                    }
+                    job.call.retry.max_retries = 0;
+                }
+                auto endpoint_outcome = EndpointWatch::Outcome::kNoCall;
                 vlmv1::ConvertPagesResponse event;
                 try {
                     if (!convert_page(job, &event, &endpoint_outcome)) {
@@ -705,16 +730,16 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                     std::println(stderr, "grpc-vlm-convert: page {} failed at the endpoint: {}",
                                  raw.page_no(), raw.error());
                     std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
-                    last_endpoint_failure = raw.error();
                     if (endpoint_failed++ == 0) {
                         first_endpoint_failure = raw.error();
                     }
                 }
                 push_page(std::move(event));
-                slot.reset();
-                // Last, so the page that finds the endpoint down is in the
-                // events before the ones that are not tried for it.
+                // After the event is queued, so that the page that finds the
+                // endpoint down comes before the ones that are not tried for
+                // it, and before the slot goes to a page that must know.
                 endpoint_watch.leave(ticket, endpoint_outcome);
+                slot.reset();
             }
         });
     }
