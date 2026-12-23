@@ -416,7 +416,9 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         if (job.nemotron) {
             NemotronPassResult passed = run_nemotron_passes(
                 job.call, *job.nemotron,
-                [&](const std::vector<VlmCall>& calls) { return run_within_slots(calls, vlm_slots_); });
+                [&](const std::vector<VlmCall>& calls) {
+                    return run_within_slots(calls, vlm_slots_);
+                });
             result = std::move(passed.result);
             shortfall = std::move(passed.shortfall);
             pass_warnings = std::move(passed.warnings);
