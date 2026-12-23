@@ -28,6 +28,11 @@ bool retryable_status(int status) {
            status == 504;
 }
 
+// The statuses that say the model behind the endpoint is not up.
+bool down_status(int status) {
+    return status >= 502 && status <= 504;
+}
+
 // Connect-level failures retry (connection refused while vLLM starts);
 // mid-request read/write/SSL failures do not — docling's Retry has
 // connect=5 but read=0.
@@ -634,6 +639,7 @@ VlmResult generate(const VlmCall& call) {
                                    [&guard](size_t, size_t) { return !guard.tripped(); });
             guard.watch(nullptr);
         }
+        result.endpoint_down = false;
         // An answer that made it in is used even if the budget ran out
         // while it arrived.
         if (response && response->status == 200) {
@@ -642,6 +648,8 @@ VlmResult generate(const VlmCall& call) {
         if (guard.tripped()) {
             break;
         }
+        result.endpoint_down = response ? down_status(response->status)
+                                        : retryable_transport(response.error());
         const bool retryable = response ? retryable_status(response->status)
                                         : retryable_transport(response.error());
         if (!retryable || retries >= policy.max_retries) {
@@ -680,6 +688,11 @@ VlmResult generate(const VlmCall& call) {
                            " s budget";
             if (retries > 0) {
                 result.error += " after " + std::to_string(retries + 1) + " attempts";
+            }
+            if (result.endpoint_down) {
+                result.error += response ? " (the last one got HTTP " +
+                                               std::to_string(response->status) + ")"
+                                         : " (the last one could not connect)";
             }
         }
         return result;

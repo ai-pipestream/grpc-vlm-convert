@@ -56,8 +56,7 @@ class VlmConvertServiceImpl final
     std::atomic<long> rejected{0};
     std::atomic<long> failed{0};
     // Streams that ended UNAVAILABLE: no page converted, and every page
-    // that was tried failed at the VLM endpoint. Counted here and nowhere
-    // else.
+    // failed at the VLM endpoint. Counted here and nowhere else.
     std::atomic<long> unavailable{0};
     std::atomic<long> pages_ok{0};
     std::atomic<long> pages_failed{0};

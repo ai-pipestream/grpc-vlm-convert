@@ -107,8 +107,7 @@ the status is still reported and nothing is guessed.
 A stream does not end OK when the endpoint served none of it. If no page
 converted and every page failed with one of the first three codes, the
 page events and the trailer are delivered as usual and the status is then
-`UNAVAILABLE`, naming the page count and the first failure (a stream that
-finds the endpoint down stops early, see Retries); the metrics
+`UNAVAILABLE`, naming the page count and the first failure; the metrics
 line counts it under `streams{unavailable=}`, not `converted=`. A stream
 where the model answered at all, however badly, still ends OK with its
 failures in the events and the trailer. A client that leaves before the
@@ -541,12 +540,17 @@ instead of holding its in-flight slot. Other statuses, and 200s that do
 not parse, fail without a retry, so a persistently failing page
 surfaces as a failed `PageRaw` after 9 attempts total.
 
-A dead endpoint does not cost that schedule once per page. When as many
-pages as the stream converts at once have found it down (no connection,
-or 502, 503 or 504 after every retry) and no page has had an answer of
-any kind, the stream stops: the trailer goes out with `pages_started`
-above `pages_ok + pages_failed`, and the status is `UNAVAILABLE`. A 429,
-a 500, a refusal or a timeout is not taken for a dead endpoint.
+A dead endpoint does not cost that schedule once per page. When a page
+finds it down (no connection, or 502, 503 or 504, on the last attempt),
+the pages after it wait for the ones still in flight, because an endpoint
+that generates one page may refuse another. If one of those gets any other
+result, the endpoint is up. If none does, the next pages are answered
+without a call: a `PageRaw` with `PAGE_ERROR_CODE_ENDPOINT_UNREACHABLE`
+that says the page was not tried. Every `GRPC_VLM_RETRY_MAX_MS` one page
+makes a single attempt, and when that finds the endpoint up all pages are
+tried again. A call in flight is never cut for this. A 429, a 500, a
+refusal, a connection lost during a call or an answer that takes too long
+is not taken for a dead endpoint.
 
 A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
@@ -692,8 +696,8 @@ other than DocLang is `INVALID_ARGUMENT`.
   client test counts the attempts), with test backoff pinned to zero.
 - The retry schedule: `Retry-After` in seconds and as a date, one past
   the budget, the attempts and the time a persistent 503 costs. A dead
-  endpoint ends a ten-page stream after its first wave of pages, and one
-  that answers any page does not.
+  endpoint is found by the first pages of a ten-page stream and not called
+  for the rest; one that is busy, loses a connection or comes back is.
 - No endpoint configured → `FAILED_PRECONDITION`.
 - Every way a page fails carries its `PageErrorCode`, an HTTP error its
   `endpoint_error`; a stream whose pages all failed at the endpoint

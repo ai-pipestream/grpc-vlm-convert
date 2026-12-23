@@ -124,6 +124,10 @@ struct VlmResult {
     std::string error;
     // Why the call failed; kNone when ok.
     VlmFailure failure = VlmFailure::kNone;
+    // True when nothing was up to answer the call: its last attempt could
+    // not connect, or was answered 502, 503 or 504. Not set for a
+    // connection that was made and then lost.
+    bool endpoint_down = false;
     // With kHttpStatus: the status of the last reply, and what its body
     // said went wrong. The message is the OpenAI error object's
     // ("error.message") or what other servers send in its place (an

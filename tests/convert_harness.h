@@ -53,6 +53,7 @@ inline std::string base64_decode(const std::string& encoded) {
 // The fake VLM: an OpenAI-compatible /v1/chat/completions that answers
 // from markers embedded in the uploaded PNG bytes:
 //   FAIL    → HTTP 503
+//   DROP    → the connection is lost in the middle of the answer
 //   REFUSE  → HTTP 400 with an OpenAI error object saying why
 //   GARBAGE → a 200 that is not a chat completion
 //   MDPAGE  → canned markdown
@@ -152,6 +153,13 @@ struct FakeVlm {
             if (png.contains("FAIL")) {
                 response.status = 503;
                 response.set_content("{\"error\":\"model overloaded\"}", "application/json");
+                return;
+            }
+            if (png.contains("DROP")) {
+                // Takes the page, then loses the connection mid-answer.
+                response.set_content_provider(
+                    64, "application/json",
+                    [](size_t, size_t, httplib::DataSink&) { return false; });
                 return;
             }
             if (png.contains("REFUSE")) {

@@ -388,6 +388,7 @@ void verify_failures_are_typed(ScriptableVlm& fake) {
     vlm::VlmResult timed_out = vlm::generate(slow);
     require(timed_out.failure == VlmFailure::kTimeout && !timed_out.cancelled,
             "a call past its budget timed out: " + timed_out.error);
+    require(!timed_out.endpoint_down, "an endpoint that took the call is not down");
     vlm::VlmCall cancelled = call_to(fake.endpoint());
     cancelled.cancelled = [] { return true; };
     vlm::VlmResult cut = vlm::generate(cancelled);
@@ -420,6 +421,16 @@ void verify_budget_and_cancellation(ScriptableVlm& fake) {
         require(fake.attempts.load() < 6, "the budget, not the retry count, ended the call");
         require(elapsed_since(started) < std::chrono::milliseconds(2500),
                 "retries and backoff spend from one budget");
+        // The budget ends during a wait here, after a 503.
+        vlm::set_retry_backoff_base_ms(-1);
+        slow = call_to(fake.endpoint() + "/slow503");
+        slow.timeout_seconds = 1;
+        slow.retry.base = slow.retry.max = std::chrono::seconds(5);
+        const vlm::VlmResult waiting = vlm::generate(slow);
+        vlm::set_retry_backoff_base_ms(0);
+        require(waiting.failure == vlm::VlmFailure::kTimeout && waiting.endpoint_down &&
+                    waiting.error.contains("HTTP 503"),
+                "a budget that ends between retries says what they found: " + waiting.error);
     }
     {
         // Parked on a model that has not answered: no bytes move, so only
@@ -857,14 +868,18 @@ int main() {
         require(failed.error.contains("503"), "the error names HTTP 503");
         require(fake.attempts > 1, "persistent 503 is retried");
         require(fake.attempts == 9, "1 initial attempt + 8 retries");
+        require(failed.endpoint_down, "a 503 says the endpoint is down");
 
-        // 429 and 504 are on docling's forcelist too.
-        for (const int status : {429, 504}) {
+        // 429, 500, 502 and 504 are retried too; the first two come from an
+        // endpoint that is up.
+        for (const int status : {429, 500, 502, 504}) {
             fake.attempts = 0;
             fake.failure_status = status;
             failed = vlm::generate(call_to(fake.endpoint()));
             require(!failed.ok && fake.attempts == 9,
                     "status " + std::to_string(status) + " is retried");
+            require(failed.endpoint_down == (status > 500),
+                    "whether status " + std::to_string(status) + " means down");
         }
         fake.failure_status = 503;
 
@@ -872,7 +887,7 @@ int main() {
         fake.attempts = 0;
         fake.failure_status = 400;
         failed = vlm::generate(call_to(fake.endpoint()));
-        require(!failed.ok, "400 fails");
+        require(!failed.ok && !failed.endpoint_down, "400 fails, and the endpoint is up");
         require(fake.attempts == 1, "400 is not retried");
         fake.failure_status = 503;
 
