@@ -19,11 +19,10 @@ namespace vlm {
 
 namespace {
 
-// Docling's api_image_request retry policy (urllib3 Retry): 5 retries,
-// exponential backoff with a 0.1s factor, on these statuses.
-constexpr int kMaxRetries = 5;
-std::atomic<long> g_backoff_base_ms{100};
+// Set by tests: replaces RetryPolicy::base in every call. Negative: unset.
+std::atomic<long> g_backoff_base_ms{-1};
 
+// The statuses that say "later" rather than "no".
 bool retryable_status(int status) {
     return status == 429 || status == 500 || status == 502 || status == 503 ||
            status == 504;
@@ -596,6 +595,12 @@ VlmResult generate(const VlmCall& call) {
                                         std::chrono::seconds(std::max(call.timeout_seconds, 0L)));
     httplib::Result response;
     int retries = 0;
+    RetryPolicy policy = call.retry;
+    if (const long base = g_backoff_base_ms.load(); base >= 0) {
+        policy.base = std::chrono::milliseconds(base);
+    }
+    // The wait the endpoint asked for, when the budget has no room for it.
+    std::optional<std::chrono::seconds> too_long;
     while (!guard.tripped()) {
         {
             // A fresh client per attempt: after a connect-level failure the
@@ -639,14 +644,28 @@ VlmResult generate(const VlmCall& call) {
         }
         const bool retryable = response ? retryable_status(response->status)
                                         : retryable_transport(response.error());
-        if (!retryable || retries == kMaxRetries) {
+        if (!retryable || retries >= policy.max_retries) {
             break;
         }
+        std::chrono::milliseconds delay = backoff_delay(policy, retries + 1);
+        if (response) {
+            // The endpoint knows when it will be ready. "Now" still waits
+            // the base delay, so a retry never follows without a pause.
+            const auto asked = retry_after_delay(response->get_header_value("Retry-After"),
+                                                 response->get_header_value("Date"),
+                                                 std::chrono::system_clock::now());
+            if (asked) {
+                if (*asked >= guard.remaining()) {
+                    // The retry could never be sent: fail now instead of
+                    // holding the page's slot until the budget ends.
+                    too_long = asked;
+                    break;
+                }
+                delay = std::max<std::chrono::milliseconds>(*asked, policy.base);
+            }
+        }
         retries++;
-        // Exponential backoff like urllib3: base * 2^(retries-1) —
-        // 0.1s, 0.2s, 0.4s, ... at the default base.
-        const long delay_ms = g_backoff_base_ms.load() << (retries - 1);
-        if (delay_ms > 0 && !guard.sleep_for(std::chrono::milliseconds(delay_ms))) {
+        if (delay.count() > 0 && !guard.sleep_for(delay)) {
             break;
         }
     }
@@ -685,6 +704,11 @@ VlmResult generate(const VlmCall& call) {
             if (result.endpoint_message_truncated) {
                 result.error += " [cut]";
             }
+        }
+        if (too_long) {
+            result.error += " (it asked for a retry after " + std::to_string(too_long->count()) +
+                            " s, past the call's " + std::to_string(call.timeout_seconds) +
+                            " s budget)";
         }
         return result;
     }

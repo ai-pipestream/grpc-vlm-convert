@@ -122,6 +122,36 @@ bool endpoint_failure(vlmv1::PageErrorCode code) {
            code == vlmv1::PAGE_ERROR_CODE_TIMEOUT;
 }
 
+// What a finished page says about the endpoint itself.
+enum class EndpointSign {
+    // Nothing: the page never reached it, or its answer did not come in time.
+    kNone,
+    // Something answered for the model, if only to refuse the page.
+    kAnswered,
+    // No connection, or a status that says the model behind it is not up
+    // (502, 503, 504), after every retry.
+    kDown,
+};
+
+EndpointSign endpoint_sign(const vlmv1::ConvertPagesResponse& event) {
+    if (event.has_page_document()) {
+        return EndpointSign::kAnswered;
+    }
+    switch (event.page_raw().error_code()) {
+        case vlmv1::PAGE_ERROR_CODE_ENDPOINT_UNREACHABLE:
+            return EndpointSign::kDown;
+        case vlmv1::PAGE_ERROR_CODE_ENDPOINT_HTTP_ERROR: {
+            const uint32_t status = event.page_raw().endpoint_error().http_status();
+            return status >= 502 && status <= 504 ? EndpointSign::kDown : EndpointSign::kAnswered;
+        }
+        case vlmv1::PAGE_ERROR_CODE_MALFORMED_RESPONSE:
+        case vlmv1::PAGE_ERROR_CODE_UNMAPPABLE_OUTPUT:
+            return EndpointSign::kAnswered;
+        default:
+            return EndpointSign::kNone;
+    }
+}
+
 // True for the stop reasons that mean the model did not finish its answer:
 // cut at max_tokens, ended by the endpoint's content filter, stopped by the
 // engine's repetition detection (docling #5621), or ended by an inference
@@ -330,12 +360,20 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     std::mutex endpoint_failure_mutex;
     uint32_t endpoint_failed = 0;
     std::string first_endpoint_failure;
+    // Whether the endpoint is up at all, until the first page it answers
+    // settles it: how many pages found it down so far. When one page per
+    // worker did, each after its whole retry schedule, the rest would only
+    // repeat it, so the stream stops there.
+    bool endpoint_answered = false;
+    size_t endpoint_down_pages = 0;
+    std::atomic<bool> endpoint_down{false};
     // Pages whose answer the model did not finish, whether they then mapped
     // or not.
     std::atomic<uint32_t> page_truncated{0};
     // Set once nobody wants this stream's answers any more: the client
     // cancelled, its deadline passed, the consumer stopped taking events,
-    // the input turned out bad, or abort_on_error met a failed page.
+    // the input turned out bad, abort_on_error met a failed page, or the
+    // endpoint turned out to be down.
     // Workers then skip queued pages, and every VLM call in flight is cut
     // short (it is each call's cancel probe).
     std::atomic<bool> halt{false};
@@ -660,11 +698,21 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 } else {
                     ok++;
                 }
+                {
+                    std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
+                    const EndpointSign sign = endpoint_sign(event);
+                    if (sign == EndpointSign::kAnswered) {
+                        endpoint_answered = true;
+                    } else if (sign == EndpointSign::kDown && !endpoint_answered &&
+                               ++endpoint_down_pages == concurrency) {
+                        endpoint_down = true;
+                    }
+                }
                 pages_finished++;
                 events.push(std::move(event));
-                if (failed_page && options.abort_on_error()) {
-                    // The stream fails ABORTED now whatever happens to the
-                    // rest, so stop paying for pages nobody will receive.
+                if ((failed_page && options.abort_on_error()) || endpoint_down.load()) {
+                    // The stream fails now whatever happens to the rest, so
+                    // stop paying for pages nobody will receive.
                     halt = true;
                 }
             }
@@ -675,7 +723,12 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     // events reach the client while later pages are still uploading.
     grpc::Status status = grpc::Status::OK;
     bool saw_input = false;
-    while (!halted() && read(&request)) {
+    bool read_all = false;  // the client sent its last page
+    while (!halted()) {
+        if (!read(&request)) {
+            read_all = true;
+            break;
+        }
         if (request.has_options()) {
             status = client_error(grpc::StatusCode::INVALID_ARGUMENT,
                                   "ConvertOptions must not repeat on the stream");
@@ -770,6 +823,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                      .sampling = {},
                      .png = {},
                      .timeout_seconds = static_cast<long>(config_.vlm_timeout_seconds),
+                     .retry = config_.retry,
                      // The operator's key goes to the operator's endpoint
                      // only, never to one a request named.
                      .api_key = endpoint_override ? Secret() : config_.vlm_api_key,
@@ -836,6 +890,17 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         return grpc::Status(grpc::StatusCode::CANCELLED, "client cancelled the stream");
     }
     // Every worker is joined, so the endpoint failure count is final.
+    const uint32_t finished = ok.load() + page_failed.load();
+    if (endpoint_down.load() && (finished < started.load() || !read_all)) {
+        // Stopped before the rest was tried: the caller must not take the
+        // pages without an answer for converted ones.
+        unavailable++;
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                            "the VLM endpoint is down: " + std::to_string(endpoint_failed) +
+                                " page(s) failed there after every retry, and the stream "
+                                "stopped without trying the rest (first: " +
+                                first_endpoint_failure + ")");
+    }
     if (ok.load() == 0 && page_failed.load() > 0 && endpoint_failed == page_failed.load()) {
         // The endpoint served nothing. The page failures and the trailer
         // are already out; an OK on top of them would count a dead

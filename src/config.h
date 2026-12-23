@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "retry_policy.h"
 #include "secret.h"
 
 namespace vlm {
@@ -64,6 +65,10 @@ struct Config {
     // Wall-clock budget for one page's VLM call, every attempt and retry
     // backoff included.
     size_t vlm_timeout_seconds = 300;
+    // When and how often a page's VLM call is tried again within that
+    // budget: GRPC_VLM_MAX_RETRIES, GRPC_VLM_RETRY_BASE_MS and
+    // GRPC_VLM_RETRY_MAX_MS.
+    RetryPolicy retry;
     // 0 disables the stdout metrics line.
     size_t metrics_interval_seconds = 60;
     // Seconds between health probes of the configured endpoint's model

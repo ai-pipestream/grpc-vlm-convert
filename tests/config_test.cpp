@@ -2,6 +2,7 @@
 // overrides, comma-list parsing with whitespace, range validation that
 // names the offending variable, and the HTTP-port disable spellings.
 
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,8 @@ constexpr const char* kAllVars[] = {
     "GRPC_VLM_HTTP_HOST",            "GRPC_VLM_HTTP_MAX_BODY_BYTES",
     "GRPC_VLM_HTTP_TOKEN",           "GRPC_VLM_LOGPROBS",
     "GRPC_VLM_MAX_PAGE_CROP_BYTES",  "GRPC_VLM_HEALTH_PROBE_SECONDS",
+    "GRPC_VLM_MAX_RETRIES",          "GRPC_VLM_RETRY_BASE_MS",
+    "GRPC_VLM_RETRY_MAX_MS",
 };
 
 void clear_env() {
@@ -71,6 +74,27 @@ void verify_defaults() {
     require(config.http_max_body_bytes == 64ULL * 1024 * 1024, "default HTTP body cap");
     require(config.http_token.empty(), "no default HTTP token");
     require(config.request_logprobs, "logprobs are requested by default");
+}
+
+void verify_retry_policy() {
+    using std::chrono::milliseconds;
+    clear_env();
+    vlm::RetryPolicy retry = vlm::load_config_from_env().retry;
+    require(retry.max_retries == 8 && retry.base == milliseconds(500) &&
+                retry.max == milliseconds(10000),
+            "default retry schedule");
+    ::setenv("GRPC_VLM_MAX_RETRIES", "0", 1);
+    ::setenv("GRPC_VLM_RETRY_BASE_MS", "20000", 1);
+    retry = vlm::load_config_from_env().retry;
+    require(retry.max_retries == 0 && retry.base == milliseconds(20000) &&
+                retry.max == milliseconds(20000),
+            "a base above the default longest wait raises it");
+    require(rejects("GRPC_VLM_RETRY_MAX_MS", "19999"), "a longest wait below the base is refused");
+    ::setenv("GRPC_VLM_RETRY_MAX_MS", "30000", 1);
+    require(vlm::load_config_from_env().retry.max == milliseconds(30000), "explicit longest wait");
+    require(rejects("GRPC_VLM_RETRY_BASE_MS", "0"), "retrying without a pause is refused");
+    require(rejects("GRPC_VLM_MAX_RETRIES", "-1"), "a negative count is refused");
+    clear_env();
 }
 
 // Off loopback the HTTP front end needs a token, or the process does not
@@ -256,6 +280,7 @@ void verify_http_port_disable() {
 int main() {
     try {
         verify_defaults();
+        verify_retry_policy();
         verify_overrides_and_lists();
         verify_range_validation();
         verify_endpoint_validation_and_banner();

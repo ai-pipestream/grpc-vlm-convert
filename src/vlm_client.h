@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "retry_policy.h"
 #include "secret.h"
 
 namespace vlm {
@@ -62,6 +63,8 @@ struct VlmCall {
     // Wall-clock budget for the whole call in seconds: every attempt and
     // every backoff sleep together, not each socket read.
     long timeout_seconds = 300;
+    // How often and when a failed attempt is made again within that budget.
+    RetryPolicy retry{};
     // Sent as "Authorization: Bearer <key>" when set. The service sets it
     // only for the endpoint the operator configured, never for one a
     // request named.
@@ -175,19 +178,20 @@ struct VlmResult {
 
 // Posts one chat completion to the endpoint (VlmCall::endpoint lists the
 // shapes it takes) with the page image inline as a data URL. Blocking;
-// meant for the worker pool. Retries like docling's
-// api_image_request: up to 5 retries with exponential backoff (100ms
-// base) on HTTP 429/500/502/503/504 and on connect-level transport
-// failures (vLLM still starting); other statuses, and 200s that do not
-// parse, fail without a retry. timeout_seconds bounds the whole call,
-// retries and backoff included, and an endpoint that drips bytes cannot
-// stretch it. When the caller's probe turns true the call ends at once,
-// mid-attempt included (the in-flight socket is shut down), and nothing
-// more is sent.
+// meant for the worker pool. Retries HTTP 429/500/502/503/504 and
+// connect-level transport failures (vLLM still starting) on
+// VlmCall::retry's schedule; other statuses, and 200s that do not parse,
+// fail without a retry. A reply's Retry-After replaces the computed wait,
+// and one that does not fit what is left of the budget fails the call at
+// once. timeout_seconds bounds the whole call, retries and backoff
+// included, and an endpoint that drips bytes cannot stretch it. When the
+// caller's probe turns true the call ends at once, mid-attempt included
+// (the in-flight socket is shut down), and nothing more is sent.
 VlmResult generate(const VlmCall& call);
 
-// Test hook: overrides the retry backoff base delay in milliseconds.
-// Tests set this to 0 so persistent-failure cases do not sleep ~3s.
+// Test hook: replaces RetryPolicy::base in every call, in milliseconds.
+// Tests set this to 0 so persistent-failure cases do not sleep; a negative
+// value gives each call its own base back.
 void set_retry_backoff_base_ms(long ms);
 
 // Validates an endpoint string enough to fail fast at startup and at RPC

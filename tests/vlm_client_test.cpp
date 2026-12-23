@@ -1,8 +1,7 @@
-// Unit tests for the VLM HTTP client retry policy (docling's
-// api_image_request: 5 retries, exponential backoff, on 429/500/502/503/
-// 504 and connect-level transport failures) against an in-process fake
-// server that counts attempts. Backoff is pinned to zero — the policy's
-// attempt counts are the assertions, not the wall-clock delays.
+// Unit tests for the VLM HTTP client retry policy (8 retries, exponential
+// backoff, on 429/500/502/503/504 and connect-level transport failures)
+// against an in-process fake server that counts attempts. Backoff is pinned to zero where attempt counts are the
+// assertion; verify_retry_schedule measures the waits themselves.
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +11,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -60,6 +61,9 @@ struct ScriptableVlm {
     int refusal_status = 400;
     std::string refusal_body;
     std::string refusal_type = "application/json";
+    // Headers of the failures counted by failures_before_success.
+    std::string retry_after;
+    std::string date;
     // When set, a 200 carries this body instead of the canned completion,
     // so response-reading cases can send tool calls, refusals, and empty
     // messages.
@@ -76,6 +80,12 @@ struct ScriptableVlm {
         refusal_status = status;
         refusal_body = std::move(body);
         refusal_type = std::move(type);
+    }
+
+    void ask_for_retry(std::string after, std::string sent = "") {
+        std::lock_guard<std::mutex> lock(refusal_mutex);
+        retry_after = std::move(after);
+        date = std::move(sent);
     }
 
     std::string target() {
@@ -111,6 +121,13 @@ struct ScriptableVlm {
                 failures_before_success--;
                 response.status = failure_status.load();
                 response.set_content("{\"error\":\"model overloaded\"}", "application/json");
+                std::lock_guard<std::mutex> lock(refusal_mutex);
+                if (!retry_after.empty()) {
+                    response.set_header("Retry-After", retry_after);
+                }
+                if (!date.empty()) {
+                    response.set_header("Date", date);
+                }
                 return;
             }
             if (garbage_200.load()) {
@@ -296,7 +313,7 @@ void verify_failures_are_typed(ScriptableVlm& fake) {
                 refused.endpoint_message == "CUDA out of memory" &&
                 refused.endpoint_type == "server_error",
             "the last retried reply's body is the one kept: " + refused.endpoint_message);
-    require(fake.attempts.load() == 6, "a 500 is still retried five times");
+    require(fake.attempts.load() == 9, "a 500 is still retried eight times");
 
     // What other servers send in place of the error object.
     struct Shape {
@@ -448,6 +465,83 @@ void verify_budget_and_cancellation(ScriptableVlm& fake) {
         require(!nothing.ok && nothing.cancelled, "an already-cancelled call is cancelled");
         require(fake.attempts.load() == 0, "nothing reaches the endpoint");
     }
+}
+
+// The waits themselves: an endpoint's Retry-After, one past the budget, and
+// the schedule a call uses when the endpoint names none.
+void verify_retry_schedule(ScriptableVlm& fake) {
+    using std::chrono::milliseconds;
+    vlm::set_retry_backoff_base_ms(-1);
+    vlm::VlmCall call = call_to(fake.endpoint());
+    call.timeout_seconds = 30;
+    call.retry = {.max_retries = 8, .base = milliseconds(20), .max = milliseconds(50)};
+    const auto run = [&](int failures, const std::string& after, const std::string& date = "") {
+        fake.attempts = 0;
+        fake.failures_before_success = failures;
+        fake.ask_for_retry(after, date);
+        const auto started = std::chrono::steady_clock::now();
+        const vlm::VlmResult result = vlm::generate(call);
+        return std::pair(result, elapsed_since(started));
+    };
+
+    // Seconds. Without them these two retries would take 60 ms.
+    auto [waited, took] = run(2, "1");
+    require(waited.ok && fake.attempts == 3, "a busy endpoint answers the third attempt");
+    require(took >= milliseconds(2000), "each retry waited the second the endpoint asked for: " +
+                                            std::to_string(took.count()) + " ms");
+
+    // A date, one second after the reply's own clock, which is years off.
+    std::tie(waited, took) =
+        run(1, "Tue, 01 Jan 2030 00:00:01 GMT", "Tue, 01 Jan 2030 00:00:00 GMT");
+    require(waited.ok && fake.attempts == 2 && took >= milliseconds(1000) &&
+                took < milliseconds(8000),
+            "a date is measured against the reply's own: " + std::to_string(took.count()) + " ms");
+
+    // "Now" and a date gone by still pause; what is neither is ignored.
+    for (const char* after : {"0", "Tue, 01 Jan 2030 00:00:00 GMT", "-5", "1.5", "soon", "1 s"}) {
+        std::tie(waited, took) = run(2, after, "Tue, 01 Jan 2030 00:00:00 GMT");
+        require(waited.ok && fake.attempts == 3 && took >= milliseconds(40),
+                std::string("retried on the base delay for \"") + after + "\"");
+    }
+
+    // No room for the wait in the budget: one attempt, and at once.
+    call.timeout_seconds = 5;
+    for (const char* after : {"120", "99999999999999999999999999", "Wed, 02 Jan 2030 00:00:00 GMT"}) {
+        fake.failure_status = 429;
+        std::tie(waited, took) = run(100, after, "Tue, 01 Jan 2030 00:00:00 GMT");
+        fake.failure_status = 503;
+        require(!waited.ok && fake.attempts == 1 && took < milliseconds(4000),
+                std::string("a wait past the budget is not started: ") + after);
+        require(waited.failure == vlm::VlmFailure::kHttpStatus && waited.http_status == 429 &&
+                    waited.error.contains("budget"),
+                "the page says what the endpoint asked for: " + waited.error);
+    }
+
+    // The schedule: 20 + 40 + 50 + 50 ms, then the call gives up.
+    call.timeout_seconds = 30;
+    call.retry.max_retries = 4;
+    std::tie(waited, took) = run(100, "");
+    require(!waited.ok && fake.attempts == 5, "max_retries + 1 attempts");
+    require(took >= milliseconds(160), "the waits add up: " + std::to_string(took.count()));
+    call.retry.max_retries = 0;
+    std::tie(waited, took) = run(100, "");
+    require(!waited.ok && fake.attempts == 1, "no retries when the policy has none");
+
+    const vlm::RetryPolicy defaults;
+    milliseconds total{0};
+    for (int retry = 1; retry <= defaults.max_retries; retry++) {
+        total += vlm::backoff_delay(defaults, retry);
+    }
+    require(total == milliseconds(45500), "the default schedule outlasts a restart");
+    require(vlm::backoff_delay({.max_retries = 1000, .base = milliseconds(3600000),
+                                .max = milliseconds(3600000)},
+                               1000) == milliseconds(3600000),
+            "the longest schedule does not overflow");
+
+    fake.failures_before_success = 0;
+    fake.ask_for_retry("");
+    fake.attempts = 0;
+    vlm::set_retry_backoff_base_ms(0);
 }
 
 // Docling #5091: read content, else the first non-empty tool-call
@@ -755,21 +849,21 @@ int main() {
         require(result.text == "<doctag/>", "response text after the retry");
         require(fake.attempts == 2, "one retry after the first 503");
 
-        // Persistent 503: the call fails after 1 initial + 5 retries.
+        // Persistent 503: the call fails after 1 initial + 8 retries.
         fake.attempts = 0;
         fake.failures_before_success = 100;
         vlm::VlmResult failed = vlm::generate(call_to(fake.endpoint()));
         require(!failed.ok, "persistent 503 fails the call");
         require(failed.error.contains("503"), "the error names HTTP 503");
         require(fake.attempts > 1, "persistent 503 is retried");
-        require(fake.attempts == 6, "1 initial attempt + 5 retries");
+        require(fake.attempts == 9, "1 initial attempt + 8 retries");
 
         // 429 and 504 are on docling's forcelist too.
         for (const int status : {429, 504}) {
             fake.attempts = 0;
             fake.failure_status = status;
             failed = vlm::generate(call_to(fake.endpoint()));
-            require(!failed.ok && fake.attempts == 6,
+            require(!failed.ok && fake.attempts == 9,
                     "status " + std::to_string(status) + " is retried");
         }
         fake.failure_status = 503;
@@ -801,6 +895,7 @@ int main() {
 
         verify_failures_are_typed(fake);
         verify_budget_and_cancellation(fake);
+        verify_retry_schedule(fake);
         verify_response_reading(fake);
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
