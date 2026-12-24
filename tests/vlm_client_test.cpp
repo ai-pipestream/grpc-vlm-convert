@@ -915,6 +915,20 @@ int main() {
         }
         fake.failure_status = 503;
 
+        // The caller is told a refusal from having no connection at all.
+        std::vector<vlm::EndpointSign> signs;
+        vlm::VlmCall told = call_to(fake.endpoint());
+        told.attempt_ended = [&](vlm::EndpointSign sign) {
+            signs.push_back(sign);
+            return true;
+        };
+        failed = vlm::generate(told);
+        told.endpoint = "http://127.0.0.1:1";
+        failed = vlm::generate(told);
+        require(!failed.ok && failed.endpoint_down, "no connection means down too");
+        require(signs == std::vector{vlm::EndpointSign::kDown, vlm::EndpointSign::kNoConnection},
+                "a 503 is a refusal, a closed port is no connection");
+
         // Other 4xx: no retry.
         fake.attempts = 0;
         fake.failure_status = 400;

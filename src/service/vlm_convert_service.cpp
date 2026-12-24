@@ -380,7 +380,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         call.attempt_started = [&] { watched.attempt_started(); };
         call.attempt_ended = [&](EndpointSign sign) { return watched.attempt_ended(sign); };
         VlmResult result = generate(call);
-        if (result.endpoint_down && !result.cancelled) {
+        if (result.endpoint_down) {
             watched.failed();
         }
         return result;

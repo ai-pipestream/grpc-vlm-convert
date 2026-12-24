@@ -135,9 +135,12 @@ void verify_a_busy_endpoint_is_not_dead() {
     std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
     pages[0] = page(1, "HOLD1");
     std::jthread release([&] {
-        // Three pages with all their attempts, and two of page 5. If page 2
-        // was there before page 1, it converts and pages 3 to 5 are the three.
-        wait_until([&] { return fake.calls.load() >= 1 + 3 * 4 + 2; });
+        // From when page 1 is held: three pages with all their attempts, and
+        // one or two of the page after them. Pages that were there before
+        // page 1 convert.
+        wait_until([&] { return fake.holding.load() == 1; });
+        const long before = fake.calls.load();
+        wait_until([&] { return fake.calls.load() >= before + 3 * 4 + 1; });
         fake.hold_released = true;
     });
     const Collected out = convert(server.channel, doctags_options(), pages);
@@ -479,6 +482,30 @@ void verify_endpoint_watch() {
         require(!down(watch), "a quick refusal shows that the slow ones were worked on");
         fail(watch);
         require(down(watch), "and that counts once");
+    }
+    {
+        // A server that is shut down refuses connections at once, and later
+        // its host is gone too and a connection times out.
+        EndpointWatch watch(activities.of("a"));
+        Call page(watch);
+        held(page, EndpointSign::kNoConnection, 0);
+        page.failed();
+        Call next(watch);
+        for (int i = 0; i < 3; i++) {
+            require(held(next, EndpointSign::kNoConnection, 10),
+                    "a connect that times out was not worked on");
+        }
+        require(held(next, EndpointSign::kDown, 60),
+                "nor does it make a slow refusal look like work");
+    }
+    {
+        // How long an attempt was held before the last reply does not matter.
+        EndpointWatch watch(activities.of("a"));
+        Call page(watch);
+        held(page, EndpointSign::kDown, 60);
+        attempt(page, EndpointSign::kUp);
+        fail(watch);
+        require(down(watch), "the slow refusal was before the reply");
     }
     {
         // Refusals of a dead proxy that take 3 to 9 s, in any order.

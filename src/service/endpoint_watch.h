@@ -26,8 +26,9 @@ struct EndpointActivity {
     uint64_t next_attempt = 0;
     // Attempts that found the endpoint up.
     uint64_t answers = 0;
-    // Since the last reply other than a refusal: the quickest refusal, and
-    // the longest that an attempt was held before it was refused or cut.
+    // Since the last reply other than a refusal, of the attempts that were not
+    // without a connection: the quickest refusal, and the longest that one was
+    // held before it was refused or cut.
     std::optional<std::chrono::steady_clock::duration> quickest_refusal;
     std::chrono::steady_clock::duration longest_held{};
 };
@@ -67,7 +68,8 @@ class EndpointActivities {
 // Not every attempt that is worked on gets an answer: its caller cuts it when
 // the page's time is up, or a proxy in between says 504. What gives it away is
 // that it was held far longer than a refusal takes, and that is as good as an
-// answer. The quick refusal may come before it or after it. When this is
+// answer. The quick refusal may come before it or after it. An attempt that
+// found no connection was not worked on, however long that took. When this is
 // wrong, the calls make all their retries, as if there were no watch; the
 // other mistake would lose pages.
 //
@@ -128,10 +130,10 @@ class EndpointWatch {
                 activity.quickest_refusal.reset();
                 activity.longest_held = {};
                 watch_.answered_ = watch_.answered_ || sign == EndpointSign::kAnswered;
-            } else if (started) {
+            } else if (started && sign != EndpointSign::kNoConnection) {
                 watch_.held(now - started_, sign == EndpointSign::kDown);
             }
-            return sign == EndpointSign::kDown && oldest && watch_.is_down();
+            return says_down(sign) && oldest && watch_.is_down();
         }
 
         // The call found the endpoint down and has no retries left.

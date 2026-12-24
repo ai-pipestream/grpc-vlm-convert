@@ -17,14 +17,20 @@ namespace vlm {
 enum class EndpointSign {
     // Nothing: the attempt was cut short before the endpoint replied.
     kNothing,
-    // Nothing was up to answer: no connection, or 502, 503 or 504.
+    // Nothing was up to answer: 502, 503 or 504.
     kDown,
+    // The same without a connection, so nothing can have worked on it.
+    kNoConnection,
     // Something was up and did not convert the page: any other status, or a
     // connection that was made and then lost.
     kUp,
     // A 200.
     kAnswered,
 };
+
+constexpr bool says_down(EndpointSign sign) {
+    return sign == EndpointSign::kDown || sign == EndpointSign::kNoConnection;
+}
 
 // One page's call to the VLM endpoint.
 struct VlmCall {

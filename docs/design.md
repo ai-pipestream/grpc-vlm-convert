@@ -562,9 +562,15 @@ request that the model never finishes gets no reply: the page's budget cuts
 it, or a proxy in between says 504. What gives it away is that it was held
 far longer than a refusal takes (more than 10 times the quickest since the
 last reply, and 1 s), and then the count starts again as after a reply, also
-when the quick refusal comes after it. The price is that a dead endpoint
+when the quick refusal comes after it. An attempt that found no connection
+was not worked on, however long that took: a server that refuses connections
+and later lets them time out is dead. The price is that a dead endpoint
 behind a proxy that says 504 slowly for some pages and refuses others at
-once keeps its retries, as if there were no such rule. What another process
+once makes every page wait through all its retries, which is slower than
+the shorter schedule before this rule. An endpoint that goes on with a
+page after its request was cut, and has no room for another one until then,
+looks dead when that takes longer than the retries of one call. What another
+process
 sends to the same endpoint is not seen: while an endpoint has no room for
 this one at all, it looks dead from here. The
 calls of a Nemotron double or triple pass count like page calls, and a page's

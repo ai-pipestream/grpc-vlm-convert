@@ -48,7 +48,7 @@ EndpointSign endpoint_sign(const httplib::Result& response, bool cut) {
                                                : EndpointSign::kUp;
     }
     if (retryable_transport(response.error())) {
-        return EndpointSign::kDown;
+        return EndpointSign::kNoConnection;
     }
     return cut ? EndpointSign::kNothing : EndpointSign::kUp;
 }
@@ -668,7 +668,7 @@ VlmResult generate(const VlmCall& call) {
         }
         const EndpointSign sign = endpoint_sign(response, guard.tripped());
         if (sign != EndpointSign::kNothing) {
-            result.endpoint_down = sign == EndpointSign::kDown;
+            result.endpoint_down = says_down(sign);
             down_reply = response ? response->status : 0;
         }
         const bool leave_it = call.attempt_ended && call.attempt_ended(sign);
