@@ -177,6 +177,33 @@ void verify_a_busy_endpoint_is_not_dead_when_its_page_never_ends() {
     vlm::set_retry_backoff_base_ms(0);
 }
 
+// The same behind a proxy that gives up on a page sooner than its budget: the
+// page gets 504, and the endpoint has no room for a moment more. A 504 that
+// took so long is a sign that the endpoint works, not that it is down.
+void verify_a_busy_endpoint_is_not_dead_behind_a_proxy() {
+    FakeVlm fake;
+    fake.capacity = 1;
+    fake.hold_limit_ms = 2500;
+    fake.works_on_ms = 400;
+    fake.start();
+    vlm::set_retry_backoff_base_ms(50);
+    vlm::Config config = config_for(fake.endpoint(), 1);
+    config.vlm_timeout_seconds = 3;
+    config.retry.max_retries = 5;
+    config.retry.max = std::chrono::milliseconds(500);
+    TestServer server(config);
+    std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
+    pages[0] = page(1, "HOLD");
+    const Collected out = convert(server.channel, doctags_options(), pages);
+    require(out.status.ok() && out.documents.size() == 9 &&
+                out.raws.at(0).error().contains("HTTP 504"),
+            "the pages after the one that got 504 convert: " +
+                std::to_string(out.documents.size()));
+    server.stop();
+    fake.stop();
+    vlm::set_retry_backoff_base_ms(0);
+}
+
 // An endpoint that has no room for one stream because it works for another
 // is up. The second stream's first pages use up their retries, and the pages
 // after them must keep theirs.
@@ -240,7 +267,8 @@ void verify_a_busy_endpoint_does_not_hide_a_dead_one() {
 }
 
 // An endpoint that was found dead comes back with room for one page. While
-// it works on that one, the pages it refuses have their retries again.
+// it works on that one, the pages it refuses have their retries again. The
+// one whose attempt began just before may be refused first, and is lost.
 void verify_an_endpoint_that_comes_back_busy() {
     FakeVlm fake;
     fake.capacity = 1;
@@ -261,7 +289,7 @@ void verify_an_endpoint_that_comes_back_busy() {
     });
     const Collected out = convert(server.channel, doctags_options(), pages);
     release.join();
-    require(out.status.ok() && out.documents.size() == 8 && out.raws.size() == 2,
+    require(out.status.ok() && out.documents.size() >= 7 && out.raws.size() <= 3,
             "the pages refused while it works on another convert: " +
                 std::to_string(out.documents.size()));
     server.stop();
@@ -373,13 +401,12 @@ void verify_endpoint_watch() {
         call.attempt_started();
         return call.attempt_ended(sign);
     };
-    // One that takes longer each time.
-    int milliseconds = 0;
-    const auto slow = [&](Call& call, EndpointSign sign) {
-        call.attempt_started();
-        milliseconds += 100;
-        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-        return call.attempt_ended(sign);
+    // One that the endpoint holds for this many seconds.
+    const auto held = [](Call& call, EndpointSign sign, double seconds) {
+        const EndpointWatch::Clock::time_point start{};
+        call.attempt_started(start);
+        return call.attempt_ended(
+            sign, start + std::chrono::milliseconds(static_cast<long>(seconds * 1000)));
     };
     const auto fail = [&](EndpointWatch& watch) {
         Call call(watch);
@@ -396,11 +423,10 @@ void verify_endpoint_watch() {
         fail(watch);
         require(down(watch), "a call that is out of retries is");
         Call other(watch);
-        slow(other, EndpointSign::kDown);
-        require(!attempt(other, EndpointSign::kNothing) && down(watch),
+        require(!held(other, EndpointSign::kNothing, 0.9) && down(watch),
                 "an attempt that was cut short says nothing");
-        slow(other, EndpointSign::kNothing);
-        require(!down(watch), "one that was held for longer than a refusal takes says it is up");
+        held(other, EndpointSign::kNothing, 1.1);
+        require(!down(watch), "one that was held far longer than a refusal says it is up");
         fail(watch);
         require(down(watch), "and then it was down again");
         require(!attempt(other, EndpointSign::kUp) && !down(watch), "any reply says it is up");
@@ -413,6 +439,66 @@ void verify_endpoint_watch() {
         require(!down(watch), "one with a 200 is patient");
         fail(watch);
         require(down(watch), "but not for ever");
+    }
+    {
+        // A page that the model never finishes, behind a proxy that says 504
+        // for it, while the endpoint refuses the other pages at once.
+        EndpointWatch watch(activities.of("a"));
+        Call stuck(watch);
+        attempt(stuck, EndpointSign::kAnswered);
+        for (int i = 0; i < 4; i++) {
+            fail(watch);
+        }
+        require(down(watch), "down, as far as the refusals say");
+        require(!held(stuck, EndpointSign::kDown, 120) && !down(watch),
+                "a 504 that took 120 s says that the endpoint worked");
+        fail(watch);
+        require(!down(watch), "the stream is patient again");
+        for (int i = 0; i < 3; i++) {
+            fail(watch);
+        }
+        require(down(watch), "one 504 counts once");
+    }
+    {
+        // The slow one first: nothing tells it from a dead proxy until the
+        // endpoint refuses another page at once.
+        EndpointWatch watch(activities.of("a"));
+        const auto fail_slowly = [&](double seconds) {
+            Call call(watch);
+            held(call, EndpointSign::kDown, seconds);
+            call.failed();
+        };
+        fail_slowly(60);
+        {
+            Call next(watch);
+            require(held(next, EndpointSign::kDown, 60), "a proxy that has nothing behind it");
+            require(!held(next, EndpointSign::kNothing, 50) &&
+                        held(next, EndpointSign::kDown, 60),
+                    "an attempt cut before the usual refusal says nothing");
+        }
+        require(!down(watch), "a quick refusal shows that the slow ones were worked on");
+        fail(watch);
+        require(down(watch), "and that counts once");
+    }
+    {
+        // Refusals of a dead proxy that take 3 to 9 s, in any order.
+        EndpointWatch watch(activities.of("a"));
+        for (const double seconds : {9.0, 3.0, 6.0, 9.0}) {
+            Call call(watch);
+            held(call, EndpointSign::kDown, seconds);
+            call.failed();
+        }
+        Call next(watch);
+        require(held(next, EndpointSign::kDown, 9), "slow refusals alone are not work");
+        // How quickly it refused before the last reply does not matter.
+        attempt(next, EndpointSign::kDown);
+        attempt(next, EndpointSign::kUp);
+        for (int i = 0; i < 2; i++) {
+            Call call(watch);
+            held(call, EndpointSign::kDown, 60);
+            call.failed();
+        }
+        require(held(next, EndpointSign::kDown, 60), "a slow proxy after a quick one");
     }
     {
         // Eight calls side by side wait through the same time, so a stream
@@ -485,6 +571,7 @@ int main() {
         verify_any_other_result_keeps_the_stream_going(&fake);
         verify_a_busy_endpoint_is_not_dead();
         verify_a_busy_endpoint_is_not_dead_when_its_page_never_ends();
+        verify_a_busy_endpoint_is_not_dead_behind_a_proxy();
         verify_an_endpoint_busy_with_another_stream_is_not_dead(1);
         verify_an_endpoint_busy_with_another_stream_is_not_dead(2);
         verify_a_busy_endpoint_does_not_hide_a_dead_one();

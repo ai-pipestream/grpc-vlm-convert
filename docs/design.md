@@ -558,9 +558,13 @@ An endpoint that is busy refuses pages too, and what tells the two apart is
 the request it is working on. So no page gives up its retries while an
 older request, of any stream of this process, is still in flight, and when
 that one gets a reply, the calls that failed beside it are forgotten. A
-request that hangs therefore keeps the retries going until its own budget
-ends, and if the endpoint had it for longer than it has ever taken to refuse
-one, it was busy with it, and the count starts again. What another process
+request that the model never finishes gets no reply: the page's budget cuts
+it, or a proxy in between says 504. What gives it away is that it was held
+far longer than a refusal takes (more than 10 times the quickest since the
+last reply, and 1 s), and then the count starts again as after a reply, also
+when the quick refusal comes after it. The price is that a dead endpoint
+behind a proxy that says 504 slowly for some pages and refuses others at
+once keeps its retries, as if there were no such rule. What another process
 sends to the same endpoint is not seen: while an endpoint has no room for
 this one at all, it looks dead from here. The
 calls of a Nemotron double or triple pass count like page calls, and a page's

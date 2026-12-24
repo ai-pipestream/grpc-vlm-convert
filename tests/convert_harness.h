@@ -94,6 +94,13 @@ struct FakeVlm {
     std::atomic<int> holding{0};
     std::atomic<bool> hold_released{false};
     std::atomic<long> held_disconnects{0};
+    // A proxy in between answers 504 for a HOLD page after this long; 0 is
+    // no limit.
+    std::atomic<int> hold_limit_ms{0};
+    // How long the model works on, and has no room, after the caller of a
+    // HOLD page or the proxy gave up on it.
+    std::atomic<int> works_on_ms{0};
+    std::atomic<std::chrono::steady_clock::time_point> no_room_until{};
     // Requests open right now, and the most that were ever open at once.
     std::atomic<int> inflight{0};
     std::atomic<int> max_inflight{0};
@@ -143,7 +150,9 @@ struct FakeVlm {
             require(url.starts_with(prefix), "image arrives as a data URL");
             const std::string png = base64_decode(url.substr(prefix.size()));
 
-            if (capacity > 0 && open > capacity && !png.contains("HOLD")) {
+            const auto arrived = std::chrono::steady_clock::now();
+            if (!png.contains("HOLD") && ((capacity > 0 && open > capacity) ||
+                                          arrived < no_room_until.load())) {
                 response.status = 503;
                 response.set_header("Retry-After", "3600");
                 return;
@@ -152,13 +161,25 @@ struct FakeVlm {
                 // Parks like a model still generating, until released or
                 // until the caller hangs up (which it records).
                 holding++;
-                while (!hold_released.load() && !request.is_connection_closed()) {
+                const std::chrono::milliseconds limit{hold_limit_ms.load()};
+                bool gave_up = false;
+                while (!hold_released.load() && !gave_up && !request.is_connection_closed()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    gave_up = limit.count() > 0 &&
+                              std::chrono::steady_clock::now() - arrived >= limit;
                 }
                 if (!hold_released.load()) {
-                    held_disconnects++;
+                    no_room_until = std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(works_on_ms.load());
+                    if (!gave_up) {
+                        held_disconnects++;
+                    }
                 }
                 holding--;
+                if (gave_up) {
+                    response.status = 504;
+                    return;
+                }
             }
             if (png.contains("SLOW")) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
