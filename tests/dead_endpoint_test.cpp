@@ -3,11 +3,20 @@
 // and an endpoint that is busy, refuses one page or comes back is not taken
 // for a dead one.
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <optional>
 #include <print>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -201,6 +210,139 @@ void verify_a_busy_endpoint_is_not_dead_behind_a_proxy() {
                 std::to_string(out.documents.size()));
     server.stop();
     fake.stop();
+    vlm::set_retry_backoff_base_ms(0);
+}
+
+// The way to a fake endpoint that takes one connection at a time. Its port is
+// closed while the endpoint works or has no room, so that a new connection is
+// refused, as by a service whose only server is not ready.
+class OneAtATime {
+  public:
+    explicit OneAtATime(FakeVlm& fake) : fake_(fake) {
+        open();
+        thread_ = std::jthread([this](const std::stop_token& stop) { run(stop); });
+    }
+
+    ~OneAtATime() {
+        thread_.request_stop();
+        thread_.join();
+        close(listener_);
+    }
+
+    OneAtATime(const OneAtATime&) = delete;
+    OneAtATime& operator=(const OneAtATime&) = delete;
+
+    std::string endpoint() const { return "http://127.0.0.1:" + std::to_string(port_); }
+
+  private:
+    static sockaddr_in loopback(int port) {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(static_cast<uint16_t>(port));
+        return address;
+    }
+
+    // Listens on a free port the first time, and on the same one after that.
+    void open() {
+        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+        const int on = 1;
+        setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        sockaddr_in address = loopback(port_);
+        socklen_t size = sizeof(address);
+        require(bind(listener_, reinterpret_cast<sockaddr*>(&address), size) == 0 &&
+                    listen(listener_, 1) == 0 &&
+                    getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0,
+                "the way to the endpoint opens");
+        port_ = ntohs(address.sin_port);
+    }
+
+    static bool readable(int fd) {
+        pollfd waiting{.fd = fd, .events = POLLIN, .revents = 0};
+        return poll(&waiting, 1, 10) == 1;
+    }
+
+    static bool send_all(int to, const std::string& bytes) {
+        return send(to, bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
+               static_cast<ssize_t>(bytes.size());
+    }
+
+    void run(const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            if (!readable(listener_)) {
+                continue;
+            }
+            const int client = accept(listener_, nullptr, nullptr);
+            close(listener_);
+            const std::string reply = exchange(stop, client);
+            // The port is open again before a page's caller knows that there
+            // is room, and after a moment when there is none.
+            const auto closed_until = fake_.no_room_until.load();
+            const bool room = std::chrono::steady_clock::now() >= closed_until;
+            if (room) {
+                open();
+            }
+            send_all(client, reply);
+            close(client);
+            if (!room) {
+                std::this_thread::sleep_until(closed_until);
+                open();
+            }
+        }
+    }
+
+    // Passes the request on, and returns the reply once it is complete.
+    std::string exchange(const std::stop_token& stop, int client) {
+        const int server = socket(AF_INET, SOCK_STREAM, 0);
+        const sockaddr_in address = loopback(fake_.port);
+        std::string reply;
+        bool open = connect(server, reinterpret_cast<const sockaddr*>(&address),
+                            sizeof(address)) == 0;
+        std::array<char, 16384> bytes;
+        while (open && !stop.stop_requested()) {
+            if (readable(client)) {
+                const ssize_t got = recv(client, bytes.data(), bytes.size(), 0);
+                open = got > 0 && send_all(server, std::string(bytes.data(), got));
+            }
+            while (open && readable(server)) {
+                const ssize_t got = recv(server, bytes.data(), bytes.size(), 0);
+                open = got > 0;
+                reply.append(bytes.data(), open ? got : 0);
+            }
+        }
+        close(server);
+        return reply;
+    }
+
+    FakeVlm& fake_;
+    int listener_ = -1;
+    int port_ = 0;
+    std::jthread thread_;
+};
+
+// An endpoint that does not even take a connection while it is busy. The
+// refused connections are the only quick refusals, and show that the 504 for
+// the page that never ends came after work.
+void verify_a_busy_endpoint_that_refuses_connections_is_not_dead() {
+    FakeVlm fake;
+    fake.hold_limit_ms = 2500;
+    fake.works_on_ms = 400;
+    fake.start();
+    OneAtATime way(fake);
+    vlm::set_retry_backoff_base_ms(50);
+    vlm::Config config = config_for(way.endpoint(), 1);
+    config.vlm_timeout_seconds = 3;
+    config.retry.max_retries = 5;
+    config.retry.max = std::chrono::milliseconds(500);
+    TestServer server(config);
+    std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
+    pages[0] = page(1, "HOLD");
+    const Collected out = convert(server.channel, doctags_options(), pages);
+    require(out.status.ok() && out.documents.size() == 9 && out.raws.size() == 1,
+            "the pages after the one that got 504 convert: " +
+                std::to_string(out.documents.size()) + ", " + out.status.error_message());
+    require(fake.refused.load() == 0, "it refused connections, not requests");
+    server.stop();
     vlm::set_retry_backoff_base_ms(0);
 }
 
@@ -507,8 +649,31 @@ void verify_endpoint_watch() {
             require(held(next, EndpointSign::kNoConnection, 10),
                     "a connect that times out was not worked on");
         }
-        require(held(next, EndpointSign::kDown, 60),
-                "nor does it make a slow refusal look like work");
+    }
+    {
+        // A busy endpoint that refuses connections while it works on a page
+        // that gets 504 in the end. The refusals come before that or after it.
+        EndpointWatch watch(activities.of("a"));
+        Call page(watch);
+        held(page, EndpointSign::kNoConnection, 0);
+        page.failed();
+        require(down(watch), "down, as far as the refusals say");
+        Call stuck(watch);
+        require(!held(stuck, EndpointSign::kDown, 120), "the 504 shows that it worked");
+        stuck.failed();
+        require(!down(watch), "and the calls that failed beside it are forgotten");
+        fail(watch);
+        require(down(watch), "once");
+    }
+    {
+        EndpointWatch watch(activities.of("a"));
+        fail_after(watch, 120);
+        Call next(watch);
+        require(held(next, EndpointSign::kDown, 120), "a slow 504 alone says nothing");
+        require(held(next, EndpointSign::kNoConnection, 13),
+                "nor with a connect that is not much quicker");
+        require(!held(next, EndpointSign::kNoConnection, 0),
+                "a connection refused at once shows that it was work");
     }
     {
         // How long an attempt was held before the last reply does not matter.
@@ -529,15 +694,15 @@ void verify_endpoint_watch() {
         }
         Call next(watch);
         require(held(next, EndpointSign::kDown, 9), "slow refusals alone are not work");
+    }
+    {
         // How quickly it refused before the last reply does not matter.
-        attempt(next, EndpointSign::kDown);
-        attempt(next, EndpointSign::kUp);
-        for (int i = 0; i < 2; i++) {
-            Call call(watch);
-            held(call, EndpointSign::kDown, 60);
-            call.failed();
-        }
-        require(held(next, EndpointSign::kDown, 60), "a slow proxy after a quick one");
+        EndpointWatch watch(activities.of("a"));
+        Call page(watch);
+        attempt(page, EndpointSign::kDown);
+        attempt(page, EndpointSign::kUp);
+        fail_after(watch, 60);
+        require(held(page, EndpointSign::kDown, 60), "a slow proxy after a quick one");
     }
     {
         // Eight calls side by side wait through the same time, so a stream
@@ -611,6 +776,7 @@ int main() {
         verify_a_busy_endpoint_is_not_dead();
         verify_a_busy_endpoint_is_not_dead_when_its_page_never_ends();
         verify_a_busy_endpoint_is_not_dead_behind_a_proxy();
+        verify_a_busy_endpoint_that_refuses_connections_is_not_dead();
         verify_an_endpoint_busy_with_another_stream_is_not_dead(1);
         verify_an_endpoint_busy_with_another_stream_is_not_dead(2);
         verify_a_busy_endpoint_does_not_hide_a_dead_one();

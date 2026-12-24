@@ -26,8 +26,8 @@ struct EndpointActivity {
     uint64_t next_attempt = 0;
     // Attempts that found the endpoint up.
     uint64_t answers = 0;
-    // Since the endpoint was last seen up, of the attempts that were not
-    // without a connection: the quickest refusal, and the longest that one was
+    // Since the endpoint was last seen up: the quickest refusal, a refused
+    // connection too, and the longest that an attempt with a connection was
     // held before it was refused or cut.
     std::optional<std::chrono::steady_clock::duration> quickest_refusal;
     std::chrono::steady_clock::duration longest_held{};
@@ -68,10 +68,13 @@ class EndpointActivities {
 // Not every attempt that is worked on gets an answer: its caller cuts it when
 // the page's time is up, or a proxy in between says 504. What gives it away is
 // that it was held far longer than a refusal takes, and that is as good as an
-// answer. The quick refusal may come before it or after it. An attempt that
-// found no connection was not worked on, however long that took. When this is
+// answer. The quick refusal may come before it or after it. When this is
 // wrong, the calls make all their retries, as if there were no watch; the
 // other mistake would lose pages.
+//
+// An attempt that found no connection was not worked on, however long that
+// took. It is still a refusal, and a quick one shows that a slow 504 was work:
+// a busy endpoint may refuse the connection itself.
 //
 // A stream that has had a 200 waits kPatience times as long: its pages would
 // be missing from a document that otherwise converted, and an endpoint that
@@ -130,8 +133,8 @@ class EndpointWatch {
                 activity.quickest_refusal.reset();
                 activity.longest_held = {};
                 watch_.answered_ = watch_.answered_ || sign == EndpointSign::kAnswered;
-            } else if (started && sign != EndpointSign::kNoConnection) {
-                watch_.held(now - started_, sign == EndpointSign::kDown);
+            } else if (started) {
+                watch_.no_answer(now - started_, sign);
             }
             return says_down(sign) && oldest && watch_.is_down();
         }
@@ -167,11 +170,13 @@ class EndpointWatch {
   private:
     // The callers of these hold the activity's mutex.
 
-    // An attempt was held for this long and got no answer.
-    void held(Clock::duration time, bool refused) {
+    // An attempt took this long and got no answer.
+    void no_answer(Clock::duration time, EndpointSign sign) {
         EndpointActivity& activity = *activity_;
-        activity.longest_held = std::max(activity.longest_held, time);
-        if (refused) {
+        if (sign != EndpointSign::kNoConnection) {
+            activity.longest_held = std::max(activity.longest_held, time);
+        }
+        if (says_down(sign)) {
             activity.quickest_refusal =
                 std::min(activity.quickest_refusal.value_or(time), time);
         }

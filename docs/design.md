@@ -555,29 +555,28 @@ from a document that otherwise converted. Calls that ran side by side count
 as one: they all waited through the same stretch of time.
 
 An endpoint that is busy refuses pages too, and what tells the two apart is
-the request it is working on. So no page gives up its retries while an
-older request, of any stream of this process, is still in flight, and when
-that one gets a reply, the calls that failed beside it are forgotten. A
-request that the model never finishes gets no reply: the page's budget cuts
-it, or a proxy in between says 504. What gives it away is that it was held
-far longer than a refusal takes (more than 10 times the quickest since the
-last reply, and 1 s), and then the count starts again as after a reply, also
-when the quick refusal comes after it. An attempt that found no connection
-was not worked on, however long that took: a server that refuses connections
-and later lets them time out is dead. The price is that a dead endpoint
-behind a proxy that says 504 slowly for some pages and refuses others at
-once makes every page wait through all its retries, which is slower than
-the shorter schedule before this rule. An endpoint that goes on with a
+the request it is working on. So no page gives up its retries while an older
+request, of any stream of this process, is still in flight, and when that one
+gets a reply, the calls that failed beside it are forgotten. A request that
+the model never finishes gets no reply: the page's budget cuts it, or a proxy
+in between says 504. What gives it away is that it was held far longer than a
+refusal takes (more than 10 times the quickest since the last reply, and 1
+s), and then the count starts again as after a reply, also when the quick
+refusal comes after it. An attempt that found no connection was not worked
+on, however long that took: a server that refuses connections and later lets
+them time out is dead. A connection refused at once is a quick refusal all
+the same, because a busy endpoint may refuse those too. The price is that a
+dead endpoint behind a proxy that says 504 slowly for some pages and refuses
+others at once makes every page wait through all its retries, which is slower
+than the shorter schedule before this rule. An endpoint that goes on with a
 page after its request was cut, and has no room for another one until then,
 looks dead when that takes longer than the retries of one call. What another
-process
-sends to the same endpoint is not seen: while an endpoint has no room for
-this one at all, it looks dead from here. The
-calls of a Nemotron double or triple pass count like page calls, and a page's
-crops, which go out side by side, as one. A 429, a
-500, a refusal and a connection lost during a call are signs that the
-endpoint is up. Any other request cut short by the end of its budget says
-nothing, and the reply before it counts.
+process sends to the same endpoint is not seen: while an endpoint has no room
+for this one at all, it looks dead from here. The calls of a Nemotron double
+or triple pass count like page calls, and a page's crops, which go out side
+by side, as one. A 429, a 500, a refusal and a connection lost during a call
+are signs that the endpoint is up. Any other request cut short by the end of
+its budget says nothing, and the reply before it counts.
 
 A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
