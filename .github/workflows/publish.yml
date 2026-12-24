@@ -42,8 +42,35 @@ env:
   HUB_REPO: docker.io/pipestreamai/grpc-vlm-convert
 
 jobs:
-  build:
+  # Says whether the push is more than documentation. A tag and a manual run
+  # have nothing to compare with and always publish.
+  changes:
     if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # To find the last run that published.
+    outputs:
+      image: ${{ steps.changes.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Look for changes that are not documentation
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            # Not the push before this one: its own run may have failed.
+            base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
+              --status success --limit 1 --json headSha --jq '.[].headSha')
+          fi
+          scripts/ci-plan.sh image "$base" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: ${{ github.server_url == 'https://github.com' && needs.changes.outputs.image == 'true' }}
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     # gRPC compiles from source in the build stage; a cold buildx cache
@@ -115,7 +142,7 @@ jobs:
 
   publish:
     name: Publish the manifest list
-    needs: build
+    needs: [build, changes]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -149,8 +176,14 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Look for newer code on main
+        id: newer
+        env:
+          MAIN: main
+        run: scripts/ci-plan.sh latest >> "$GITHUB_OUTPUT"
       - name: Create the manifest list and prove it
         env:
+          LATEST: ${{ steps.newer.outputs.latest }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
