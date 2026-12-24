@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -24,6 +26,8 @@ struct EndpointActivity {
     uint64_t next_attempt = 0;
     // Attempts that found the endpoint up.
     uint64_t answers = 0;
+    // The longest that the endpoint took to refuse an attempt.
+    std::chrono::steady_clock::duration longest_refusal{};
 };
 
 // One activity per endpoint, for as long as a stream uses it.
@@ -57,6 +61,10 @@ class EndpointActivities {
 // tells them apart is the attempt it is working on. So no call gives up while
 // an attempt older than its own is still in flight, and when that one gets an
 // answer, the calls that failed beside it are forgotten.
+//
+// An attempt that its caller cuts short got no answer. When the endpoint had
+// it for longer than it has ever taken to refuse one, it was working on it,
+// which is as good as an answer. A shorter one says nothing.
 //
 // A stream that has had a 200 waits kPatience times as long: its pages would
 // be missing from a document that otherwise converted, and an endpoint that
@@ -92,6 +100,7 @@ class EndpointWatch {
             std::lock_guard<std::mutex> lock(watch_.activity_->mutex);
             leave();
             attempt_ = watch_.activity_->next_attempt++;
+            started_ = std::chrono::steady_clock::now();
             watch_.activity_->running.insert(*attempt_);
         }
 
@@ -101,8 +110,14 @@ class EndpointWatch {
             EndpointActivity& activity = *watch_.activity_;
             std::lock_guard<std::mutex> lock(activity.mutex);
             const bool oldest = attempt_ && *activity.running.begin() == *attempt_;
+            const bool started = attempt_.has_value();
             leave();
-            if (sign == EndpointSign::kUp || sign == EndpointSign::kAnswered) {
+            const auto took = std::chrono::steady_clock::now() - started_;
+            if (sign == EndpointSign::kDown) {
+                activity.longest_refusal = std::max(activity.longest_refusal, took);
+            }
+            if (sign == EndpointSign::kUp || sign == EndpointSign::kAnswered ||
+                (sign == EndpointSign::kNothing && started && took > activity.longest_refusal)) {
                 activity.answers++;
                 watch_.answered_ = watch_.answered_ || sign == EndpointSign::kAnswered;
             }
@@ -134,6 +149,7 @@ class EndpointWatch {
         uint64_t answers_before_ = 0;
         uint64_t round_ = 0;
         std::optional<uint64_t> attempt_;
+        std::chrono::steady_clock::time_point started_;
     };
 
   private:

@@ -207,10 +207,11 @@ struct VlmResult {
 // VlmCall::retry's schedule; other statuses, and 200s that do not parse,
 // fail without a retry. A reply's Retry-After replaces the computed wait,
 // and one that does not fit what is left of the budget fails the call at
-// once for a 429 and is passed over for the others. timeout_seconds bounds the whole call, retries and backoff
-// included, and an endpoint that drips bytes cannot stretch it. When the
-// caller's probe turns true the call ends at once, mid-attempt included
-// (the in-flight socket is shut down), and nothing more is sent.
+// once for a 429 and is passed over for the others. timeout_seconds bounds
+// the whole call, retries and backoff included, and an endpoint that drips
+// bytes cannot stretch it. When the caller's probe turns true the call ends
+// at once, mid-attempt included (the in-flight socket is shut down), and
+// nothing more is sent.
 VlmResult generate(const VlmCall& call);
 
 // Test hook: replaces RetryPolicy::base in every call, in milliseconds.

@@ -745,7 +745,7 @@ int main() {
         verify_an_endpoint_that_dies_during_the_passes();
         verify_a_refused_crop_costs_only_itself();
         verify_crops_refused_by_a_busy_endpoint();
-    verify_a_restart_during_the_crops();
+        verify_a_restart_during_the_crops();
         verify_crops_stay_within_the_inflight_cap();
         verify_single_pass_matches_docling();
         verify_page_size_from_png_header();

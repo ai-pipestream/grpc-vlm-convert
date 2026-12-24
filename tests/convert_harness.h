@@ -79,7 +79,8 @@ struct FakeVlm {
     // How long a page takes to fail that way.
     std::atomic<int> fail_after_ms{0};
     // More requests at once than this are answered as FAIL is; 0 is no
-    // limit.
+    // limit. A HOLD page always gets its place, so that a test does not
+    // depend on which of two requests is first.
     std::atomic<int> capacity{0};
     // The most recent request body, for wire-level assertions (stop
     // strings, max_tokens). Guarded: the handler runs on the server
@@ -142,7 +143,7 @@ struct FakeVlm {
             require(url.starts_with(prefix), "image arrives as a data URL");
             const std::string png = base64_decode(url.substr(prefix.size()));
 
-            if (capacity > 0 && open > capacity) {
+            if (capacity > 0 && open > capacity && !png.contains("HOLD")) {
                 response.status = 503;
                 response.set_header("Retry-After", "3600");
                 return;

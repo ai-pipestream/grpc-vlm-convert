@@ -559,12 +559,15 @@ the request it is working on. So no page gives up its retries while an
 older request, of any stream of this process, is still in flight, and when
 that one gets a reply, the calls that failed beside it are forgotten. A
 request that hangs therefore keeps the retries going until its own budget
-ends. What another process sends to the same endpoint is not seen. The
+ends, and if the endpoint had it for longer than it has ever taken to refuse
+one, it was busy with it, and the count starts again. What another process
+sends to the same endpoint is not seen: while an endpoint has no room for
+this one at all, it looks dead from here. The
 calls of a Nemotron double or triple pass count like page calls, and a page's
 crops, which go out side by side, as one. A 429, a
 500, a refusal and a connection lost during a call are signs that the
-endpoint is up. A request cut short by the end of its budget says nothing,
-and the reply before it counts.
+endpoint is up. Any other request cut short by the end of its budget says
+nothing, and the reply before it counts.
 
 A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
