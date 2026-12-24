@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,10 +54,9 @@ class EndpointActivities {
 // any stream, brings the retries back.
 //
 // An endpoint with no room refuses calls just as a dead one does, and what
-// tells them apart is the attempt it is working on. So a failed call counts
-// only when every attempt that was in flight as it failed is over and none
-// of them found the endpoint up, and no call gives up while an attempt older
-// than its own is still in flight.
+// tells them apart is the attempt it is working on. So no call gives up while
+// an attempt older than its own is still in flight, and when that one gets an
+// answer, the calls that failed beside it are forgotten.
 //
 // Enough is one call per page the stream converts at once. A stream that has
 // had a 200 waits kPatience times as long: its pages would be missing from a
@@ -114,7 +112,7 @@ class EndpointWatch {
             std::lock_guard<std::mutex> lock(activity.mutex);
             watch_.forget_failures_before_an_answer();
             if (answers_before_ == activity.answers) {
-                watch_.unsettled_.push_back(activity.next_attempt);
+                watch_.failures_++;
             }  // else it was up, and only had no room for this call
         }
 
@@ -135,12 +133,6 @@ class EndpointWatch {
     // The callers of these hold the activity's mutex.
     bool is_down() {
         forget_failures_before_an_answer();
-        const std::set<uint64_t>& running = activity_->running;
-        while (!unsettled_.empty() &&
-               (running.empty() || *running.begin() >= unsettled_.front())) {
-            unsettled_.pop_front();
-            failures_++;
-        }
         return failures_ >= (answered_ ? kPatience : 1) * wave_;
     }
 
@@ -148,7 +140,6 @@ class EndpointWatch {
         if (seen_answers_ != activity_->answers) {
             seen_answers_ = activity_->answers;
             failures_ = 0;
-            unsettled_.clear();
         }
     }
 
@@ -157,10 +148,8 @@ class EndpointWatch {
     // The rest is guarded by the activity's mutex.
     bool answered_ = false;
     uint64_t seen_answers_ = 0;
-    // Failed calls since the endpoint was last seen up: those that count,
-    // and for each other one the first attempt that started after it.
+    // Failed calls since the endpoint was last seen up.
     size_t failures_ = 0;
-    std::deque<uint64_t> unsettled_;
 };
 
 }  // namespace vlm

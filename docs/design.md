@@ -554,16 +554,15 @@ stream that has had a 200 takes four times as many failed calls, about
 document that otherwise converted.
 
 An endpoint that is busy refuses pages too, and what tells the two apart is
-the request it is working on. So a failed call counts only once every
-request that was in flight as it failed, of any stream of this process, has
-ended without a sign that the endpoint is up, and no page gives up its
-retries while an older request is still in flight. A request that hangs
-therefore keeps the retries going until its own budget ends. What another
-process sends to the same endpoint is not seen. The calls of a Nemotron
-double or triple pass count like page calls. A 429, a 500, a refusal and a
-connection lost during a call are signs that the endpoint is up. A request
-cut short by the end of its budget says nothing, and the reply before it
-counts.
+the request it is working on. So no page gives up its retries while an
+older request, of any stream of this process, is still in flight, and when
+that one gets a reply, the calls that failed beside it are forgotten. A
+request that hangs therefore keeps the retries going until its own budget
+ends. What another process sends to the same endpoint is not seen. The
+calls of a Nemotron double or triple pass count like page calls. A 429, a
+500, a refusal and a connection lost during a call are signs that the
+endpoint is up. A request cut short by the end of its budget says nothing,
+and the reply before it counts.
 
 A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
