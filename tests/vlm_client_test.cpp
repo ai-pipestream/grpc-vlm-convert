@@ -529,6 +529,17 @@ void verify_retry_schedule(ScriptableVlm& fake) {
                 "the page says what the endpoint asked for: " + waited.error);
     }
 
+    // Neither is one that starts "now" with less than the base delay left.
+    call.retry.base = call.retry.max = milliseconds(10000);
+    fake.failure_status = 429;
+    std::tie(waited, took) = run(100, "0");
+    fake.failure_status = 503;
+    require(waited.failure == vlm::VlmFailure::kHttpStatus && fake.attempts == 1 &&
+                took < milliseconds(4000),
+            "a pause past the budget is not started: " + waited.error);
+    call.retry.base = milliseconds(20);
+    call.retry.max = milliseconds(50);
+
     // A 503 only guesses when it is ready: the schedule goes on without it.
     std::tie(waited, took) = run(2, "120");
     require(waited.ok && fake.attempts == 3 && took < milliseconds(4000),
@@ -536,14 +547,14 @@ void verify_retry_schedule(ScriptableVlm& fake) {
 
     // Told that the endpoint is down, a call leaves it at one attempt, but
     // only when that attempt finds it down.
-    call.give_up_when_down = [] { return true; };
+    call.attempt_ended = [](vlm::EndpointSign) { return true; };
     std::tie(waited, took) = run(2, "");
     require(!waited.ok && fake.attempts == 1 && waited.endpoint_down, "a 503 is not tried again");
     fake.failure_status = 429;
     std::tie(waited, took) = run(2, "");
     fake.failure_status = 503;
     require(waited.ok && fake.attempts == 3, "a 429 is");
-    call.give_up_when_down = nullptr;
+    call.attempt_ended = nullptr;
 
     // The schedule: 20 + 40 + 50 + 50 ms, then the call gives up.
     call.timeout_seconds = 30;
@@ -705,6 +716,10 @@ int main() {
                     std::string("a different host, port, path or query is another endpoint: ") +
                         other);
         }
+        require(vlm::endpoint_key("http://VLM") == vlm::endpoint_key("http://vlm:080/v1") &&
+                    vlm::endpoint_key("http://vlm/a") != vlm::endpoint_key("http://vlm/b") &&
+                    vlm::endpoint_key("not-a-url").empty(),
+                "the key is one for the spellings of one endpoint");
         require(!vlm::same_endpoint("http://vlm:8080", "https://vlm:8080") &&
                     !vlm::same_endpoint("not-a-url", "not-a-url"),
                 "an endpoint that does not parse matches nothing, itself included");

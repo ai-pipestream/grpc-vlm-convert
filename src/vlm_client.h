@@ -13,6 +13,19 @@
 
 namespace vlm {
 
+// What one attempt says about the endpoint.
+enum class EndpointSign {
+    // Nothing: the attempt was cut short before the endpoint replied.
+    kNothing,
+    // Nothing was up to answer: no connection, or 502, 503 or 504.
+    kDown,
+    // Something was up and did not convert the page: any other status, or a
+    // connection that was made and then lost.
+    kUp,
+    // A 200.
+    kAnswered,
+};
+
 // One page's call to the VLM endpoint.
 struct VlmCall {
     // OpenAI-compatible endpoint in one of three shapes: a base such as
@@ -65,10 +78,12 @@ struct VlmCall {
     long timeout_seconds = 300;
     // How often and when a failed attempt is made again within that budget.
     RetryPolicy retry{};
-    // Asked after an attempt that found the endpoint down
-    // (VlmResult::endpoint_down): true makes it the last one. Other failures
-    // keep their retries. Empty means never.
-    std::function<bool()> give_up_when_down{};
+    // Called before and after every attempt, by the thread that makes it.
+    // attempt_ended gets what the attempt says about the endpoint; true
+    // makes an attempt that found it down the last one. Other failures keep
+    // their retries. Either may be empty.
+    std::function<void()> attempt_started{};
+    std::function<bool(EndpointSign)> attempt_ended{};
     // Sent as "Authorization: Bearer <key>" when set. The service sets it
     // only for the endpoint the operator configured, never for one a
     // request named.
@@ -129,8 +144,9 @@ struct VlmResult {
     // Why the call failed; kNone when ok.
     VlmFailure failure = VlmFailure::kNone;
     // True when nothing was up to answer the call: its last attempt could
-    // not connect, or was answered 502, 503 or 504. Not set for a
-    // connection that was made and then lost.
+    // not connect, or was answered 502, 503 or 504. An attempt that the end
+    // of the budget cut short says nothing, so the one before it counts. Not
+    // set for a connection that was made and then lost.
     bool endpoint_down = false;
     // With kHttpStatus: the status of the last reply, and what its body
     // said went wrong. The message is the OpenAI error object's
@@ -191,7 +207,7 @@ struct VlmResult {
 // VlmCall::retry's schedule; other statuses, and 200s that do not parse,
 // fail without a retry. A reply's Retry-After replaces the computed wait,
 // and one that does not fit what is left of the budget fails the call at
-// once. timeout_seconds bounds the whole call, retries and backoff
+// once for a 429 and is passed over for the others. timeout_seconds bounds the whole call, retries and backoff
 // included, and an endpoint that drips bytes cannot stretch it. When the
 // caller's probe turns true the call ends at once, mid-attempt included
 // (the in-flight socket is shut down), and nothing more is sent.
@@ -217,6 +233,11 @@ std::string endpoint_error(const std::string& endpoint);
 // path prefix or query is a different endpoint. False when either does
 // not parse.
 bool same_endpoint(const std::string& left, const std::string& right);
+
+// One string for all spellings of an endpoint that same_endpoint takes for
+// one. For lookups only: it holds the path and the query, which may hold a
+// token, so it is never shown. Empty when the endpoint does not parse.
+std::string endpoint_key(const std::string& endpoint);
 
 // Where an endpoint lists its models: the route beside its chat
 // completions one ("/v1/models" under the same path prefix, the query

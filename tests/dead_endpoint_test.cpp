@@ -45,14 +45,23 @@ void verify_dead_endpoint_is_found_once(FakeVlm* fake) {
     require(out.status.error_code() == grpc::StatusCode::UNAVAILABLE &&
                 out.status.error_message().contains("HTTP 503"),
             "a dead endpoint ends the stream UNAVAILABLE: " + out.status.error_message());
-    // A third page may start between the ends of the first two.
-    require(fake->calls.load() >= 2 * 4 + 8 && fake->calls.load() <= 3 * 4 + 7,
+    // A third page may start between the ends of the first two, and a page
+    // refused while an older attempt is in flight tries once more.
+    require(fake->calls.load() >= 2 * 4 + 8 && fake->calls.load() < 30,
             "only the first pages were tried again: " + std::to_string(fake->calls.load()));
     require(out.raws.size() == 10 && out.got_complete && out.complete_last &&
                 out.complete.pages_started() == 10 && out.complete.pages_failed() == 10,
             "every page is answered and counted");
     require(server.service->unavailable.load() == 1 && server.service->converted.load() == 0,
             "the stream counts as unavailable");
+
+    // One page at a time, the count is exact.
+    TestServer single(config_for(fake->endpoint(), 1));
+    fake->calls = 0;
+    convert(single.channel, doctags_options(), ten_pages("FAIL"));
+    require(fake->calls.load() == 4 + 9,
+            "only the first page was tried again: " + std::to_string(fake->calls.load()));
+    single.stop();
 
     // abort_on_error keeps its own meaning.
     vlmv1::ConvertOptions abort = doctags_options();
@@ -113,44 +122,43 @@ void verify_any_other_result_keeps_the_stream_going(FakeVlm* fake) {
     server.stop();
 }
 
-// An endpoint that generates one page may refuse another. The page in
-// flight is not cut, and the pages after it are tried.
+// An endpoint with room for one page works on page 1 and refuses the others.
+// Pages 2 to 4 use up their retries meanwhile. The page in flight is not cut,
+// and the pages after them keep their retries.
 void verify_a_busy_endpoint_is_not_dead() {
     FakeVlm fake;
+    fake.capacity = 1;
     fake.start();
-    // Pages 2 and 3 take longer to fail than an answer takes.
     vlm::set_retry_backoff_base_ms(50);
     TestServer server(config_for(fake.endpoint(), 2));
     std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
     pages[0] = page(1, "HOLD1");
-    pages[1] = page(2, "FAIL2");
-    pages[2] = page(3, "FAIL3");
     std::jthread release([&] {
-        // Page 1 is held long after page 2 has made all its attempts.
-        wait_until([&] { return fake.calls.load() >= 5; });
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // Three pages with all their attempts, and two of page 5. Page 1
+        // may need a second attempt if page 2 arrives before it.
+        wait_until([&] { return fake.calls.load() >= 1 + 3 * 4 + 2; });
         fake.hold_released = true;
     });
     const Collected out = convert(server.channel, doctags_options(), pages);
-    require(out.status.ok() && out.documents.size() == 8 && out.raws.size() == 2,
-            "all pages but the two refused ones convert: " +
-                std::to_string(out.documents.size()) + ", " + out.status.error_message());
-    require(fake.held_disconnects.load() == 0, "the page in flight was not cut");
     release.join();
+    require(out.status.ok() && out.documents.size() == 7 && out.raws.size() == 3,
+            "only the pages that found no room fail: " + std::to_string(out.documents.size()) +
+                ", " + out.status.error_message());
+    require(fake.held_disconnects.load() == 0, "the page in flight was not cut");
     server.stop();
     fake.stop();
     vlm::set_retry_backoff_base_ms(0);
 }
 
 // An endpoint that has no room for one stream because it works for another
-// is up. The second stream's first page uses up its retries, and the pages
-// after it must keep theirs.
-void verify_an_endpoint_busy_with_another_stream_is_not_dead() {
+// is up. The second stream's first pages use up their retries, and the pages
+// after them must keep theirs.
+void verify_an_endpoint_busy_with_another_stream_is_not_dead(size_t concurrency) {
     FakeVlm fake;
     fake.capacity = 1;
     fake.start();
     vlm::set_retry_backoff_base_ms(50);
-    vlm::Config config = config_for(fake.endpoint(), 1);
+    vlm::Config config = config_for(fake.endpoint(), concurrency);
     config.retry.max_retries = 5;
     config.retry.max = std::chrono::milliseconds(500);
     TestServer server(config);
@@ -158,23 +166,102 @@ void verify_an_endpoint_busy_with_another_stream_is_not_dead() {
         const Collected out = convert(server.channel, doctags_options(), {page(1, "HOLD")});
         require(out.documents.size() == 1, "the page that kept the endpoint busy converts");
     });
-    wait_until([&] { return fake.holding.load() == 1; });
-    std::this_thread::sleep_for(EndpointWatch::kOlder + std::chrono::milliseconds(100));
+    require(wait_until([&] { return fake.holding.load() == 1; }), "the other page is held");
     std::jthread release([&] {
-        // The page of the other stream, page 1 with all its attempts, and
-        // two attempts of page 2.
-        wait_until([&] { return fake.calls.load() >= 1 + 6 + 2; });
+        // The page of the other stream, the first pages with all their
+        // attempts, and two more of each page after them.
+        wait_until([&] { return fake.calls.load() >= static_cast<long>(1 + concurrency * 8); });
         fake.hold_released = true;
     });
     const Collected out = convert(server.channel, doctags_options(), ten_pages("PAGE"));
     release.join();
     other.join();
-    require(out.status.ok() && out.documents.size() == 9 && out.raws.size() == 1,
-            "only the page that found no room fails: " + std::to_string(out.documents.size()) +
+    require(out.status.ok() && out.raws.size() == concurrency &&
+                out.documents.size() == 10 - concurrency,
+            "only the pages that found no room fail: " + std::to_string(out.documents.size()) +
                 ", " + out.status.error_message());
     server.stop();
     fake.stop();
     vlm::set_retry_backoff_base_ms(0);
+}
+
+// An endpoint that was found dead comes back with room for one page. While
+// it works on that one, the pages it refuses have their retries again.
+void verify_an_endpoint_that_comes_back_busy() {
+    FakeVlm fake;
+    fake.capacity = 1;
+    fake.start();
+    vlm::set_retry_backoff_base_ms(50);
+    vlm::Config config = config_for(fake.endpoint(), 2);
+    config.retry.max_retries = 5;
+    TestServer server(config);
+    std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
+    pages[0] = page(1, "FAIL");
+    pages[1] = page(2, "FAIL");
+    pages[2] = page(3, "HOLD");
+    std::jthread release([&] {
+        wait_until([&] { return fake.holding.load() == 1; });
+        const long before = fake.calls.load();
+        wait_until([&] { return fake.calls.load() >= before + 3; });
+        fake.hold_released = true;
+    });
+    const Collected out = convert(server.channel, doctags_options(), pages);
+    release.join();
+    require(out.status.ok() && out.documents.size() == 8 && out.raws.size() == 2,
+            "the pages refused while it works on another convert: " +
+                std::to_string(out.documents.size()));
+    server.stop();
+    fake.stop();
+    vlm::set_retry_backoff_base_ms(0);
+}
+
+// A call that the end of its budget cuts short says nothing by itself, and
+// does not hide what the endpoint said before.
+void verify_a_page_out_of_time_does_not_hide_a_dead_endpoint() {
+    {
+        // A proxy that takes its time to say 504, or here 503.
+        FakeVlm fake;
+        fake.fail_after_ms = 800;
+        fake.start();
+        vlm::Config config = config_for(fake.endpoint(), 1);
+        config.vlm_timeout_seconds = 2;
+        TestServer server(config);
+        std::vector<vlmv1::PageImage> pages = ten_pages("FAIL");
+        pages.resize(4);
+        const Collected out = convert(server.channel, doctags_options(), pages);
+        require(out.status.error_code() == grpc::StatusCode::UNAVAILABLE && out.raws.size() == 4 &&
+                    out.raws[0].error().contains("budget") &&
+                    out.raws[0].error().contains("HTTP 503"),
+                "page 1 runs out of time and says why: " + out.raws.at(0).error());
+        require(fake.calls.load() <= 3 + 3,
+                "the pages after it make one attempt: " + std::to_string(fake.calls.load()));
+        server.stop();
+        fake.stop();
+    }
+    {
+        // Page 1 is never answered and the others are refused. The endpoint
+        // may be busy for as long as page 1 waits, and no longer.
+        FakeVlm fake;
+        fake.start();
+        vlm::set_retry_backoff_base_ms(50);
+        vlm::Config config = config_for(fake.endpoint(), 2);
+        config.vlm_timeout_seconds = 3;
+        config.retry.max_retries = 5;
+        config.retry.max = std::chrono::milliseconds(500);
+        TestServer server(config);
+        std::vector<vlmv1::PageImage> pages = ten_pages("FAIL");
+        pages[0] = page(1, "HOLD");
+        const Collected out = convert(server.channel, doctags_options(), pages);
+        require(out.status.error_code() == grpc::StatusCode::UNAVAILABLE && out.raws.size() == 10,
+                "nothing converts: " + out.status.error_message());
+        // Pages 2 to 4 with all their attempts, and one each of the others;
+        // two of those in flight together may cost a few more.
+        require(fake.calls.load() <= 1 + 3 * 6 + 6 + 6,
+                "the retries end with page 1: " + std::to_string(fake.calls.load()));
+        server.stop();
+        fake.stop();
+        vlm::set_retry_backoff_base_ms(0);
+    }
 }
 
 // A client that keeps its side open gets an answer for every page, and an
@@ -224,40 +311,78 @@ void verify_open_stream_and_recovery(FakeVlm* fake) {
 
 // The watch on its own, where the order of events is exact.
 void verify_endpoint_watch() {
-    using std::chrono::milliseconds;
-    const auto start = EndpointWatch::Clock::now();
+    using vlm::EndpointSign;
+    using Call = EndpointWatch::Call;
     vlm::EndpointActivities activities;
+    // One attempt, and whether the call should leave it at that.
+    const auto attempt = [](Call& call, EndpointSign sign) {
+        call.attempt_started();
+        return call.attempt_ended(sign);
+    };
+    const auto fail = [&](EndpointWatch& watch) {
+        Call call(watch);
+        attempt(call, EndpointSign::kDown);
+        call.failed();
+    };
+    const auto down = [&](EndpointWatch& watch) {
+        Call call(watch);
+        return attempt(call, EndpointSign::kDown);
+    };
     {
         EndpointWatch watch(activities.of("a"), 2);
-        const auto first = watch.begin(start);
-        const auto second = watch.begin(start + milliseconds(10));
-        watch.end(second, true);
-        require(!watch.is_down(), "one of two pages is not enough");
-        watch.end(first, true);
-        require(watch.is_down(), "calls that started together count, in any order");
-        const auto third = watch.begin(start);
-        watch.end(third, std::nullopt);
-        require(watch.is_down(), "a cancelled call says nothing");
-        watch.end(watch.begin(start), false);
-        require(!watch.is_down(), "any other result says that it is up");
+        fail(watch);
+        require(!down(watch), "one of two pages is not enough");
+        fail(watch);
+        require(down(watch), "two are");
+        Call other(watch);
+        require(!attempt(other, EndpointSign::kNothing) && down(watch),
+                "an attempt that was cut short says nothing");
+        require(!attempt(other, EndpointSign::kUp) && !down(watch), "any reply says it is up");
+        fail(watch);
+        fail(watch);
+        require(down(watch), "a stream without a 200 stays impatient");
+        attempt(other, EndpointSign::kAnswered);
+        for (int i = 0; i < 7; i++) {
+            fail(watch);
+        }
+        require(!down(watch), "one with a 200 is patient");
+        fail(watch);
+        require(down(watch), "but not for ever");
     }
     {
         EndpointWatch watch(activities.of("a"), 1);
         EndpointWatch other(activities.of("a"), 1);
         EndpointWatch elsewhere(activities.of("b"), 1);
-        const auto older = other.begin(start);
-        const auto refused = watch.begin(start + EndpointWatch::kOlder);
-        watch.end(refused, true);
-        require(!watch.is_down(), "the endpoint may be busy with an older call");
-        const auto during = watch.begin(start);
-        other.end(older, false);
-        watch.end(during, true);
-        require(!watch.is_down(), "it answered another stream during the call");
-        watch.end(watch.begin(start), true);
-        elsewhere.end(elsewhere.begin(start), false);
-        require(watch.is_down(), "another endpoint's answer says nothing");
-        other.end(other.begin(start), false);
-        require(!watch.is_down(), "another stream's answer brings the retries back");
+        Call busy(other);
+        busy.attempt_started();
+        fail(watch);
+        require(!down(watch), "the endpoint may be working on another call");
+        {
+            Call during(watch);
+            attempt(during, EndpointSign::kDown);
+            busy.attempt_ended(EndpointSign::kAnswered);
+            during.failed();
+        }
+        require(!down(watch), "it answered another stream during the call");
+        busy.attempt_started();
+        fail(watch);
+        busy.attempt_ended(EndpointSign::kNothing);
+        require(down(watch), "the other call ended without an answer");
+        busy.attempt_started();
+        require(!down(watch), "it may be back, and busy with an older attempt");
+        busy.attempt_ended(EndpointSign::kDown);
+        require(down(watch), "it was not");
+        Call(elsewhere).attempt_ended(EndpointSign::kAnswered);
+        require(down(watch), "another endpoint's answer says nothing");
+        attempt(busy, EndpointSign::kAnswered);
+        require(!down(watch), "another stream's answer brings the retries back");
+    }
+    {
+        // A call that ends by an exception leaves no attempt behind.
+        EndpointWatch watch(activities.of("a"), 1);
+        Call(watch).attempt_started();
+        fail(watch);
+        require(down(watch), "nothing is in flight");
     }
 }
 
@@ -274,7 +399,10 @@ int main() {
         verify_a_bad_page_costs_only_itself(&fake);
         verify_any_other_result_keeps_the_stream_going(&fake);
         verify_a_busy_endpoint_is_not_dead();
-        verify_an_endpoint_busy_with_another_stream_is_not_dead();
+        verify_an_endpoint_busy_with_another_stream_is_not_dead(1);
+        verify_an_endpoint_busy_with_another_stream_is_not_dead(2);
+        verify_an_endpoint_that_comes_back_busy();
+        verify_a_page_out_of_time_does_not_hide_a_dead_endpoint();
         verify_open_stream_and_recovery(&fake);
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());

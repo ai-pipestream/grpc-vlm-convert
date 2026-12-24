@@ -545,19 +545,25 @@ A dead endpoint does not cost that schedule once per page
 (`service/endpoint_watch.h`). Every page calls the endpoint. When as many
 calls in a row as the stream converts pages at once have found it down (no
 connection, or 502, 503 or 504, on the last attempt), the others make no
-more retries while it is down: each costs one refused attempt. The first
-other result brings the retries back, so a page that always fails costs
+more retries while it is down: each costs one failed attempt, which is the
+connect timeout of 10 s when the host does not even refuse. The first
+other reply brings the retries back, so a page that always fails costs
 only itself, and an endpoint that comes back is found by the next page. A
-stream that has had an answer takes four times as many failed calls, about
+stream that has had a 200 takes four times as many failed calls, about
 3 minutes with the defaults, because its pages would be missing from a
 document that otherwise converted.
 
-An endpoint that is busy refuses pages too. So a failed call does not count
-when the endpoint answered any stream of this process meanwhile, or when an
-older call to it is still in flight. The calls of a Nemotron double or
-triple pass count like page calls. A 429, a 500, a refusal, a connection
-lost during a call or an answer that takes too long is not taken for a dead
-endpoint.
+An endpoint that is busy refuses pages too, and what tells the two apart is
+the request it is working on. So a failed call counts only once every
+request that was in flight as it failed, of any stream of this process, has
+ended without a sign that the endpoint is up, and no page gives up its
+retries while an older request is still in flight. A request that hangs
+therefore keeps the retries going until its own budget ends. What another
+process sends to the same endpoint is not seen. The calls of a Nemotron
+double or triple pass count like page calls. A 429, a 500, a refusal and a
+connection lost during a call are signs that the endpoint is up. A request
+cut short by the end of its budget says nothing, and the reply before it
+counts.
 
 A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`

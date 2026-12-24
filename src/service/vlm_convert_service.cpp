@@ -331,7 +331,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     uint32_t endpoint_failed = 0;
     std::string first_endpoint_failure;
     // Keeps a dead endpoint from costing every page its whole schedule.
-    EndpointWatch endpoint_watch(endpoint_activities_.of(endpoint_origin(endpoint)),
+    EndpointWatch endpoint_watch(endpoint_activities_.of(endpoint_key(endpoint)),
                                  std::min(concurrency, config_.max_inflight));
     // Pages whose answer the model did not finish, whether they then mapped
     // or not.
@@ -377,20 +377,13 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
 
     // One call to the endpoint, with the retries that make sense by now.
     auto call_endpoint = [&](VlmCall call) {
-        const EndpointWatch::Call watched = endpoint_watch.begin();
-        call.give_up_when_down = [&] { return endpoint_watch.is_down(); };
-        std::optional<bool> down;
-        VlmResult result;
-        try {
-            result = generate(call);
-            if (!result.cancelled) {
-                down = result.endpoint_down;
-            }
-        } catch (...) {
-            endpoint_watch.end(watched, down);
-            throw;
+        EndpointWatch::Call watched(endpoint_watch);
+        call.attempt_started = [&] { watched.attempt_started(); };
+        call.attempt_ended = [&](EndpointSign sign) { return watched.attempt_ended(sign); };
+        VlmResult result = generate(call);
+        if (result.endpoint_down && !result.cancelled) {
+            watched.failed();
         }
-        endpoint_watch.end(watched, down);
         return result;
     };
 

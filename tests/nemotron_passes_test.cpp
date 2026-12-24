@@ -319,6 +319,9 @@ struct StageEndpoint {
     std::thread thread;
     int port = 0;
     std::string page_text = kPageText;
+    // Called for each request with its number, before it is answered. May
+    // block.
+    std::function<void(size_t request)> on_request;
     // Says from the stage and the number of the request, from 1, whether
     // it is answered 503.
     std::function<bool(const std::string& stage, size_t request)> down;
@@ -336,9 +339,14 @@ struct StageEndpoint {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const nlohmann::json body = nlohmann::json::parse(request.body);
+            size_t number = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 bodies.push_back(body);
+                number = bodies.size();
+            }
+            if (on_request) {
+                on_request(number);
             }
             const bool crop = body.value("temperature", 0.0) == 0.1;
             const bool detection = body.value("max_tokens", 0) == 4096;
@@ -514,6 +522,48 @@ void verify_a_refused_crop_costs_only_itself() {
             "only the refused crop is missing");
 }
 
+// An endpoint with room for one call works on the first crop and refuses the
+// seven sent beside it until they give up. The eight after them must keep
+// their retries.
+void verify_crops_refused_by_a_busy_endpoint() {
+    StageEndpoint endpoint;
+    endpoint.page_text.clear();
+    for (int i = 0; i < 16; i++) {
+        endpoint.page_text += std::format("<x_0.1><y_{:.2f}>{}<x_0.3><y_{:.2f}><class_Table>\n",
+                                          0.05 * i + 0.05, kPageTable, 0.05 * i + 0.09);
+    }
+    constexpr size_t kAttempts = 4;
+    // The page, the first crop, and seven crops with all their attempts,
+    // then one attempt each of the next seven.
+    constexpr size_t kRelease = 2 + 7 * kAttempts + 7;
+    std::atomic<bool> released{false};
+    std::atomic<size_t> seen{0};
+    endpoint.on_request = [&](size_t request) {
+        seen = std::max(seen.load(), request);
+        if (request == 2) {
+            for (int i = 0; i < 1000 && seen.load() < kRelease; i++) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            released = true;
+        }
+    };
+    endpoint.down = [&](const std::string&, size_t request) { return request > 2 && !released; };
+    endpoint.start();
+    vlm::Config config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(endpoint.port);
+    config.concurrency = 1;
+    config.max_inflight = 8;
+    config.retry = {.max_retries = kAttempts - 1,
+                    .base = std::chrono::milliseconds(100),
+                    .max = std::chrono::milliseconds(100)};
+    vlm::VlmConvertServiceImpl service(config);
+    const vlmv1::PageDocument page = convert_double_pass(service);
+    require(page.warnings_size() == 1 && page.warnings(0).message().starts_with("7 of 16 "),
+            "only the crops that found no room are missing: " +
+                (page.warnings_size() > 0 ? page.warnings(0).message() : std::string("none")));
+    require(service.vlm_slots().in_use() == 0, "every slot is given back");
+}
+
 void verify_service_runs_the_passes() {
     StageEndpoint endpoint;
     endpoint.start();
@@ -641,6 +691,7 @@ int main() {
         verify_service_runs_the_passes();
         verify_an_endpoint_that_dies_during_the_passes();
         verify_a_refused_crop_costs_only_itself();
+        verify_crops_refused_by_a_busy_endpoint();
         verify_crops_stay_within_the_inflight_cap();
         verify_single_pass_matches_docling();
         verify_page_size_from_png_header();

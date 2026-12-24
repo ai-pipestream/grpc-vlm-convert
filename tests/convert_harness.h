@@ -76,6 +76,8 @@ struct FakeVlm {
     std::atomic<long> calls{0};
     // Answers every page as FAIL does.
     std::atomic<bool> fail_all{false};
+    // How long a page takes to fail that way.
+    std::atomic<int> fail_after_ms{0};
     // More requests at once than this are answered as FAIL is; 0 is no
     // limit.
     std::atomic<int> capacity{0};
@@ -161,6 +163,7 @@ struct FakeVlm {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
             if (fail_all || png.contains("FAIL")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(fail_after_ms.load()));
                 response.status = 503;
                 response.set_content("{\"error\":\"model overloaded\"}", "application/json");
                 return;
