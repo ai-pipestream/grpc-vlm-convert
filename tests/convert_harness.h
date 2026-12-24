@@ -59,6 +59,7 @@ inline std::string base64_decode(const std::string& encoded) {
 //   MDPAGE  → canned markdown
 //   RAWTEXT → prose without markup (mapping failure for DocTags)
 //   PICTURES → canned DocTags with two full-page pictures
+//   LONGTEXT → canned DocTags with a paragraph of 100,000 letters
 //   DOTSPAGE → canned dots.ocr layout JSON
 //   DOTSPROSE → prose where a dots.ocr layout was asked for
 //   BLANKREPLY → an empty answer
@@ -251,6 +252,8 @@ struct FakeVlm {
                     "<picture><loc_0><loc_0><loc_500><loc_500></picture>"
                     "<picture><loc_0><loc_0><loc_500><loc_500></picture>"
                     "</doctag>";
+            } else if (png.contains("LONGTEXT")) {
+                content = "<doctag><text>" + std::string(100'000, 'x') + "</text></doctag>";
             } else if (png.contains("WIDETABLE")) {
                 // A table row past the column cap, as a looping model emits.
                 content = "<doctag><otsl>";

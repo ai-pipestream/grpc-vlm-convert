@@ -53,14 +53,14 @@ struct Config {
     // remaining pictures go without an image and a PageWarning says so;
     // the default keeps a page under gRPC's default 4 MiB receive limit.
     size_t max_page_crop_bytes = 3ULL * 1024 * 1024;
-    // Bytes of page images one stream may hold read but not yet answered,
-    // queued or in flight (GRPC_VLM_MAX_STREAM_BUFFERED_BYTES, default 4 ×
-    // max_page_bytes). A stream at the cap stops reading, so gRPC flow
-    // control pushes back on its client instead of the server buffering
-    // whatever it is sent.
+    // Bytes one stream may hold: page images read but not yet answered, and
+    // answers its client has not taken (GRPC_VLM_MAX_STREAM_BUFFERED_BYTES,
+    // default 4 × max_page_bytes). A stream at the cap stops reading, so
+    // gRPC flow control pushes back on its client instead of the server
+    // buffering whatever it is sent.
     size_t max_stream_buffered_bytes = 4 * (32ULL * 1024 * 1024);
-    // The same bound across every stream (GRPC_VLM_MAX_BUFFERED_BYTES,
-    // default 16 × max_page_bytes).
+    // Bytes of page images read but not yet answered across every stream
+    // (GRPC_VLM_MAX_BUFFERED_BYTES, default 16 × max_page_bytes).
     size_t max_buffered_bytes = 16 * (32ULL * 1024 * 1024);
     // Wall-clock budget for one page's VLM call, every attempt and retry
     // backoff included.
