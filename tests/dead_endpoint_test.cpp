@@ -4,6 +4,7 @@
 // for a dead one.
 
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <optional>
 #include <print>
@@ -45,9 +46,9 @@ void verify_dead_endpoint_is_found_once(FakeVlm* fake) {
     require(out.status.error_code() == grpc::StatusCode::UNAVAILABLE &&
                 out.status.error_message().contains("HTTP 503"),
             "a dead endpoint ends the stream UNAVAILABLE: " + out.status.error_message());
-    // A third page may start between the ends of the first two, and a page
-    // refused while an older attempt is in flight tries once more.
-    require(fake->calls.load() >= 2 * 4 + 8 && fake->calls.load() < 30,
+    // The second page is on its way when the first has made all its attempts,
+    // and a page refused while an older attempt is in flight tries once more.
+    require(fake->calls.load() >= 4 + 9 && fake->calls.load() < 30,
             "only the first pages were tried again: " + std::to_string(fake->calls.load()));
     require(out.raws.size() == 10 && out.got_complete && out.complete_last &&
                 out.complete.pages_started() == 10 && out.complete.pages_failed() == 10,
@@ -329,20 +330,18 @@ void verify_endpoint_watch() {
         return attempt(call, EndpointSign::kDown);
     };
     {
-        EndpointWatch watch(activities.of("a"), 2);
+        EndpointWatch watch(activities.of("a"));
+        require(!down(watch), "one refusal is not enough");
         fail(watch);
-        require(!down(watch), "one of two pages is not enough");
-        fail(watch);
-        require(down(watch), "two are");
+        require(down(watch), "a call that is out of retries is");
         Call other(watch);
         require(!attempt(other, EndpointSign::kNothing) && down(watch),
                 "an attempt that was cut short says nothing");
         require(!attempt(other, EndpointSign::kUp) && !down(watch), "any reply says it is up");
         fail(watch);
-        fail(watch);
         require(down(watch), "a stream without a 200 stays impatient");
         attempt(other, EndpointSign::kAnswered);
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 3; i++) {
             fail(watch);
         }
         require(!down(watch), "one with a 200 is patient");
@@ -350,9 +349,29 @@ void verify_endpoint_watch() {
         require(down(watch), "but not for ever");
     }
     {
-        EndpointWatch watch(activities.of("a"), 1);
-        EndpointWatch other(activities.of("a"), 1);
-        EndpointWatch elsewhere(activities.of("b"), 1);
+        // Eight calls side by side wait through the same time, so a stream
+        // with a 200 needs four such rounds.
+        EndpointWatch watch(activities.of("a"));
+        {
+            Call page(watch);
+            attempt(page, EndpointSign::kAnswered);
+        }
+        for (int round = 0; round < 4; round++) {
+            require(!down(watch), "patient after rounds: " + std::to_string(round));
+            std::deque<Call> crops;
+            for (int i = 0; i < 8; i++) {
+                attempt(crops.emplace_back(watch), EndpointSign::kDown);
+            }
+            for (Call& crop : crops) {
+                crop.failed();
+            }
+        }
+        require(down(watch), "down after four rounds");
+    }
+    {
+        EndpointWatch watch(activities.of("a"));
+        EndpointWatch other(activities.of("a"));
+        EndpointWatch elsewhere(activities.of("b"));
         Call busy(other);
         busy.attempt_started();
         fail(watch);
@@ -379,7 +398,7 @@ void verify_endpoint_watch() {
     }
     {
         // A call that ends by an exception leaves no attempt behind.
-        EndpointWatch watch(activities.of("a"), 1);
+        EndpointWatch watch(activities.of("a"));
         Call(watch).attempt_started();
         fail(watch);
         require(down(watch), "nothing is in flight");

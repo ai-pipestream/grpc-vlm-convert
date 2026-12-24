@@ -48,26 +48,28 @@ class EndpointActivities {
 // Tells one stream when to stop repeating the whole retry schedule against a
 // dead endpoint.
 //
-// Every page calls the endpoint. Once enough calls in a row have found it
-// down after all their retries, the others make no more retries while it is
-// down, so each costs one refused attempt. The first sign that it is up, of
-// any stream, brings the retries back.
+// Every page calls the endpoint. Once a call has found it down after all its
+// retries, the others make no more retries while it is down, so each costs
+// one refused attempt. The first sign that it is up, of any stream, brings
+// the retries back.
 //
 // An endpoint with no room refuses calls just as a dead one does, and what
 // tells them apart is the attempt it is working on. So no call gives up while
 // an attempt older than its own is still in flight, and when that one gets an
 // answer, the calls that failed beside it are forgotten.
 //
-// Enough is one call per page the stream converts at once. A stream that has
-// had a 200 waits kPatience times as long: its pages would be missing from a
-// document that otherwise converted, and an endpoint that was up is likely
-// to be restarting.
+// A stream that has had a 200 waits kPatience times as long: its pages would
+// be missing from a document that otherwise converted, and an endpoint that
+// was up is likely to be restarting. That is a time, so it takes kPatience
+// failed calls that began one after the other. Calls that ran side by side,
+// pages or the crops of one page, waited through the same stretch of it and
+// count as one.
 class EndpointWatch {
   public:
     static constexpr size_t kPatience = 4;
 
-    EndpointWatch(std::shared_ptr<EndpointActivity> activity, size_t pages_at_once)
-        : activity_(std::move(activity)), wave_(pages_at_once) {}
+    explicit EndpointWatch(std::shared_ptr<EndpointActivity> activity)
+        : activity_(std::move(activity)) {}
 
     // One call, from its first attempt to its result. Used by one thread.
     class Call {
@@ -75,6 +77,7 @@ class EndpointWatch {
         explicit Call(EndpointWatch& watch) : watch_(watch) {
             std::lock_guard<std::mutex> lock(watch_.activity_->mutex);
             answers_before_ = watch_.activity_->answers;
+            round_ = watch_.round_;
         }
 
         ~Call() {
@@ -111,9 +114,12 @@ class EndpointWatch {
             EndpointActivity& activity = *watch_.activity_;
             std::lock_guard<std::mutex> lock(activity.mutex);
             watch_.forget_failures_before_an_answer();
-            if (answers_before_ == activity.answers) {
+            // An answer since the call began means that the endpoint was up,
+            // and only had no room for it.
+            if (answers_before_ == activity.answers && round_ == watch_.round_) {
+                watch_.round_++;
                 watch_.failures_++;
-            }  // else it was up, and only had no room for this call
+            }
         }
 
       private:
@@ -126,6 +132,7 @@ class EndpointWatch {
 
         EndpointWatch& watch_;
         uint64_t answers_before_ = 0;
+        uint64_t round_ = 0;
         std::optional<uint64_t> attempt_;
     };
 
@@ -133,7 +140,7 @@ class EndpointWatch {
     // The callers of these hold the activity's mutex.
     bool is_down() {
         forget_failures_before_an_answer();
-        return failures_ >= (answered_ ? kPatience : 1) * wave_;
+        return failures_ >= (answered_ ? kPatience : 1);
     }
 
     void forget_failures_before_an_answer() {
@@ -144,12 +151,15 @@ class EndpointWatch {
     }
 
     const std::shared_ptr<EndpointActivity> activity_;
-    const size_t wave_;
     // The rest is guarded by the activity's mutex.
     bool answered_ = false;
     uint64_t seen_answers_ = 0;
-    // Failed calls since the endpoint was last seen up.
+    // Failed calls since the endpoint was last seen up, of those that began
+    // after the one counted before them had ended.
     size_t failures_ = 0;
+    // Failed calls ever counted; a call remembers how many there were when it
+    // began.
+    uint64_t round_ = 0;
 };
 
 }  // namespace vlm

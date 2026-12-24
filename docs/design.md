@@ -542,16 +542,17 @@ without a retry, so a persistently failing page surfaces as a failed
 `PageRaw` after 9 attempts total.
 
 A dead endpoint does not cost that schedule once per page
-(`service/endpoint_watch.h`). Every page calls the endpoint. When as many
-calls in a row as the stream converts pages at once have found it down (no
-connection, or 502, 503 or 504, on the last attempt), the others make no
-more retries while it is down: each costs one failed attempt, which is the
+(`service/endpoint_watch.h`). Every page calls the endpoint. When one call
+has found it down (no connection, or 502, 503 or 504, on the last attempt)
+and nothing has answered meanwhile, the others make no more retries while
+it is down: each costs one failed attempt, which is the
 connect timeout of 10 s when the host does not even refuse. The first
 other reply brings the retries back, so a page that always fails costs
 only itself, and an endpoint that comes back is found by the next page. A
-stream that has had a 200 takes four times as many failed calls, about
-3 minutes with the defaults, because its pages would be missing from a
-document that otherwise converted.
+stream that has had a 200 waits through four such calls one after the
+other, about 3 minutes with the defaults, because its pages would be missing
+from a document that otherwise converted. Calls that ran side by side count
+as one: they all waited through the same stretch of time.
 
 An endpoint that is busy refuses pages too, and what tells the two apart is
 the request it is working on. So no page gives up its retries while an
@@ -559,7 +560,8 @@ older request, of any stream of this process, is still in flight, and when
 that one gets a reply, the calls that failed beside it are forgotten. A
 request that hangs therefore keeps the retries going until its own budget
 ends. What another process sends to the same endpoint is not seen. The
-calls of a Nemotron double or triple pass count like page calls. A 429, a
+calls of a Nemotron double or triple pass count like page calls, and a page's
+crops, which go out side by side, as one. A 429, a
 500, a refusal and a connection lost during a call are signs that the
 endpoint is up. A request cut short by the end of its budget says nothing,
 and the reply before it counts.

@@ -331,8 +331,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     uint32_t endpoint_failed = 0;
     std::string first_endpoint_failure;
     // Keeps a dead endpoint from costing every page its whole schedule.
-    EndpointWatch endpoint_watch(endpoint_activities_.of(endpoint_key(endpoint)),
-                                 std::min(concurrency, config_.max_inflight));
+    EndpointWatch endpoint_watch(endpoint_activities_.of(endpoint_key(endpoint)));
     // Pages whose answer the model did not finish, whether they then mapped
     // or not.
     std::atomic<uint32_t> page_truncated{0};

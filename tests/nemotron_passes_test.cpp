@@ -424,9 +424,12 @@ vlmv1::ConvertPagesResponse convert_one(vlm::VlmConvertServiceImpl& service,
 }
 
 // One double pass page through the service; returns its PageDocument.
-vlmv1::PageDocument convert_double_pass(vlm::VlmConvertServiceImpl& service) {
-    const vlmv1::ConvertPagesResponse event = convert_one(
-        service, nemotron_options(vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE), gray_page(1000, 800));
+// crop_batch is how many crops go out side by side, 0 for the default of 8.
+vlmv1::PageDocument convert_double_pass(vlm::VlmConvertServiceImpl& service,
+                                        uint32_t crop_batch = 0) {
+    vlmv1::ConvertOptions options = nemotron_options(vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE);
+    options.mutable_nemotron_parse()->set_crop_batch_size(crop_batch);
+    const vlmv1::ConvertPagesResponse event = convert_one(service, options, gray_page(1000, 800));
     require(event.has_page_document(), "double pass: the page maps");
     return event.page_document();
 }
@@ -523,27 +526,35 @@ void verify_a_refused_crop_costs_only_itself() {
 }
 
 // An endpoint with room for one call works on the first crop and refuses the
-// seven sent beside it until they give up. The eight after them must keep
-// their retries.
+// seven that go out beside it, for four rounds of crops, which is all the
+// patience a stream has. The crops after those must still keep their
+// retries: the first one is still being worked on.
 void verify_crops_refused_by_a_busy_endpoint() {
+    constexpr size_t kAttempts = 4;
+    constexpr size_t kRefused = 7 * 4;
+    constexpr size_t kCrops = 1 + kRefused + 7;
     StageEndpoint endpoint;
     endpoint.page_text.clear();
-    for (int i = 0; i < 16; i++) {
-        endpoint.page_text += std::format("<x_0.1><y_{:.2f}>{}<x_0.3><y_{:.2f}><class_Table>\n",
-                                          0.05 * i + 0.05, kPageTable, 0.05 * i + 0.09);
+    for (size_t i = 0; i < kCrops; i++) {
+        const double left = 0.1 + 0.4 * static_cast<double>(i % 2);
+        const double top = 0.04 + 0.05 * static_cast<double>(i / 2);
+        endpoint.page_text += std::format(
+            "<x_{:.1f}><y_{:.2f}>{}<x_{:.1f}><y_{:.2f}><class_Table>\n", left, top, kPageTable,
+            left + 0.3, top + 0.04);
     }
-    constexpr size_t kAttempts = 4;
-    // The page, the first crop, and seven crops with all their attempts,
-    // then one attempt each of the next seven.
-    constexpr size_t kRelease = 2 + 7 * kAttempts + 7;
+    // The page, the first crop, the refused ones with all their attempts,
+    // then one attempt each of the last seven.
+    constexpr size_t kRelease = 2 + kRefused * kAttempts + 7;
     std::atomic<bool> released{false};
+    std::atomic<bool> gave_up_waiting{false};
     std::atomic<size_t> seen{0};
     endpoint.on_request = [&](size_t request) {
         seen = std::max(seen.load(), request);
         if (request == 2) {
-            for (int i = 0; i < 1000 && seen.load() < kRelease; i++) {
+            for (int i = 0; i < 3000 && seen.load() < kRelease; i++) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
+            gave_up_waiting = seen.load() < kRelease;
             released = true;
         }
     };
@@ -557,11 +568,53 @@ void verify_crops_refused_by_a_busy_endpoint() {
                     .base = std::chrono::milliseconds(100),
                     .max = std::chrono::milliseconds(100)};
     vlm::VlmConvertServiceImpl service(config);
-    const vlmv1::PageDocument page = convert_double_pass(service);
-    require(page.warnings_size() == 1 && page.warnings(0).message().starts_with("7 of 16 "),
-            "only the crops that found no room are missing: " +
-                (page.warnings_size() > 0 ? page.warnings(0).message() : std::string("none")));
+    const vlmv1::PageDocument page = convert_double_pass(service, kCrops);
+    require(!gave_up_waiting, "the last crops were refused too: " + std::to_string(seen.load()));
+    require(page.warnings_size() == 1, "the refused crops are missing");
+    const std::string& warning = page.warnings(0).message();
+    // On a busy machine the crops do not keep step, and one more may be out
+    // of attempts when the endpoint gets room.
+    require(warning.contains(std::format(" of {} region crops", kCrops)) &&
+                std::stoul(warning) >= kRefused - 3 && std::stoul(warning) <= kRefused + 3,
+            "only the crops that found no room are missing: " + warning);
     require(service.vlm_slots().in_use() == 0, "every slot is given back");
+}
+
+// The crops of a page go out side by side, so when the endpoint restarts
+// under them they all fail in the time that one call waits. The next page
+// must keep its retries, and converts once the endpoint is back.
+void verify_a_restart_during_the_crops() {
+    constexpr size_t kAttempts = 4;
+    // After the first page's own call: its eight crops with all their
+    // attempts, then two attempts of the next page.
+    constexpr size_t kBack = 1 + 8 * kAttempts + 2;
+    StageEndpoint endpoint;
+    endpoint.page_text.clear();
+    for (int i = 0; i < 8; i++) {
+        endpoint.page_text += std::format("<x_0.1><y_{:.2f}>{}<x_0.3><y_{:.2f}><class_Table>\n",
+                                          0.1 * i + 0.05, kPageTable, 0.1 * i + 0.13);
+    }
+    endpoint.down = [](const std::string&, size_t request) {
+        return request > 1 && request <= kBack;
+    };
+    endpoint.start();
+    vlm::Config config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(endpoint.port);
+    config.concurrency = 1;
+    config.max_inflight = 8;
+    config.retry = {.max_retries = kAttempts - 1,
+                    .base = std::chrono::milliseconds(20),
+                    .max = std::chrono::milliseconds(20)};
+    vlm::VlmConvertServiceImpl service(config);
+    const auto answers = convert_pages(service, vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE, 3);
+    require(answers[0].has_page_document() && answers[0].page_document().warnings_size() == 1 &&
+                answers[0].page_document().warnings(0).message().starts_with("8 of 8 "),
+            "the restart costs the first page its crops");
+    for (const size_t later : {1, 2}) {
+        require(answers[later].has_page_document() &&
+                    answers[later].page_document().warnings_size() == 0,
+                "the pages after it convert: " + answers[later].page_raw().error());
+    }
 }
 
 void verify_service_runs_the_passes() {
@@ -692,6 +745,7 @@ int main() {
         verify_an_endpoint_that_dies_during_the_passes();
         verify_a_refused_crop_costs_only_itself();
         verify_crops_refused_by_a_busy_endpoint();
+    verify_a_restart_during_the_crops();
         verify_crops_stay_within_the_inflight_cap();
         verify_single_pass_matches_docling();
         verify_page_size_from_png_header();
