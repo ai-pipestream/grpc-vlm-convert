@@ -14,7 +14,7 @@ namespace vlm {
 class Lease;
 
 // A counting budget with first-come, first-served blocking acquisition:
-// bytes of page images for the buffer caps, call slots for the in-flight
+// bytes of pages for the buffer caps, call slots for the in-flight
 // cap. Waiters queue in arrival order, so a large page is not starved by a
 // run of small ones, and a waiter whose stream stops leaves the line
 // instead of parking an RPC thread nobody is waiting on.

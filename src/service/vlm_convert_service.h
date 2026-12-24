@@ -18,8 +18,8 @@ namespace vlm {
 // call returns, never held for an earlier page.
 //
 // Memory and endpoint load are bounded per stream and process-wide: a page
-// is admitted only when its bytes fit both the stream's and the process's
-// buffer budget (until then the read loop stops reading, so gRPC flow
+// is admitted only when both the stream's and the process's buffer budget
+// have room for it (until then the read loop stops reading, so gRPC flow
 // control pushes back on the client), and every page takes one of the
 // process's in-flight slots for its VLM call and the mapping of the answer.
 class VlmConvertServiceImpl final

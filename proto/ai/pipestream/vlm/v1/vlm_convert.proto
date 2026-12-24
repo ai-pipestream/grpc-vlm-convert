@@ -425,8 +425,8 @@ message ConvertPagesResponse {
   // Exactly one event kind per message.
   oneof event {
     // A page entered the model queue: emitted when the server admits it
-    // (its bytes fit the stream's and the server's buffer budgets), before
-    // its VLM call starts.
+    // (the stream's and the server's buffer budgets have room for it),
+    // before its VLM call starts.
     PageStarted page_started = 1;
     // A converted page: a Document fragment carrying that page's items,
     // pictures, and tables with page provenance.

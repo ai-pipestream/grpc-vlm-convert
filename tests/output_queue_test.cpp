@@ -22,7 +22,8 @@ namespace {
 
 constexpr int kPages = 60;
 
-// One stream whose client takes nothing until read() is called.
+// One stream whose client takes no answer until read() is called. It does take
+// the events before that, so the first answer is on its way out to it.
 class UnreadStream {
   public:
     UnreadStream(vlm::VlmConvertServiceImpl& service, std::vector<vlmv1::PageImage> pages,
@@ -88,7 +89,9 @@ class UnreadStream {
 
     bool take(const vlmv1::ConvertPagesResponse& event) {
         std::unique_lock<std::mutex> lock(mutex_);
-        changed_.wait(lock, [this] { return client_ != Client::kWaits; });
+        changed_.wait(lock, [&] {
+            return client_ != Client::kWaits || event.has_page_started();
+        });
         if (client_ == Client::kGone) {
             return false;
         }
@@ -198,10 +201,52 @@ void verify_small_answers_take_little(FakeVlm* fake) {
 
     const std::string padding(100'000, ' ');
     UnreadStream client(service, pages_with("PAGE" + padding, kPages));
-    require(wait_until([&] { return service.pages_finished.load() == kPages; }),
+    wait_until([&] { return service.pages_finished.load() == kPages; }, 60);
+    require(service.pages_finished.load() == kPages,
             "pages of 6 MB with small answers all convert unread: " +
                 std::to_string(service.pages_finished.load()));
     require(client.read().ok(), "and arrive");
+}
+
+// An answer keeps its share until its write has returned: one that fills the
+// budget lets no other page in while it is on its way out.
+void verify_an_answer_counts_until_it_is_written(FakeVlm* fake) {
+    vlm::Config config;
+    config.endpoint = fake->endpoint();
+    config.concurrency = 2;
+    config.max_stream_buffered_bytes = 100'000;
+    vlm::VlmConvertServiceImpl service(config);
+    fake->calls = 0;
+
+    // The images fill the budget too, so that one page is let in at a time.
+    UnreadStream client(service, pages_with("LONGTEXT" + std::string(100'000, ' '), 5));
+    const long converted = calls_at_rest(*fake);
+    require(converted == 1,
+            "no page is let in before the write returns: " + std::to_string(converted));
+    require(client.read().ok() && client.collected().documents.size() == 5,
+            "and all come once it does");
+}
+
+// In a small budget every worker still has a page to work on.
+void verify_a_small_budget_keeps_every_worker_busy() {
+    constexpr int kWorkers = 32;
+    FakeVlm fake;
+    // Its own default depends on the machine, and may hold fewer calls.
+    fake.server.new_task_queue = [] { return new httplib::ThreadPool(2 * kWorkers); };
+    fake.start();
+    vlm::Config config;
+    config.endpoint = fake.endpoint();
+    config.concurrency = kWorkers;
+    config.max_inflight = kWorkers;
+    config.max_stream_buffered_bytes = 1 << 20;
+    vlm::VlmConvertServiceImpl service(config);
+
+    UnreadStream client(service, pages_with("HOLD", 2 * kWorkers));
+    wait_until([&] { return fake.holding.load() == kWorkers; }, 60);
+    const int holding = fake.holding.load();
+    fake.hold_released = true;
+    require(holding == kWorkers, "every worker has a page: " + std::to_string(holding));
+    require(client.read().ok(), "and they all convert");
 }
 
 // A lease that changes its size: past the capacity without waiting, and
@@ -233,6 +278,8 @@ int main() {
         verify_unread_answers_stop_their_stream(&fake);
         verify_unread_answers_stop_no_other_stream(&fake);
         verify_small_answers_take_little(&fake);
+        verify_an_answer_counts_until_it_is_written(&fake);
+        verify_a_small_budget_keeps_every_worker_busy();
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());
         fake.stop();

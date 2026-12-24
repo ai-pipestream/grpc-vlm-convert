@@ -331,7 +331,8 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     // writer has written it. A client that does not read its answers thus
     // stops its own stream, and must read while it uploads. The process
     // lease ends with the mapping: held any longer, a few such clients
-    // would stop everybody else's streams too.
+    // would stop everybody else's streams too. (POST /v1/convert "writes"
+    // into its one answer body, so there the answers are not bounded.)
     Budget stream_bytes(config_.max_stream_buffered_bytes);
     Channel<PageJob> jobs;
     Channel<Outbound> events;

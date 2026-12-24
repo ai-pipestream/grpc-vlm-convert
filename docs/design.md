@@ -612,10 +612,22 @@ waiters are served in arrival order.
   small budget that would leave workers idle, so there the least is a
   sixteenth of the budget, or a share that leaves every worker two pages
   when that is less. An answer larger than its page counted for is not
-  held back, and takes the stream over its budget by the difference.
+  held back, and takes the stream over its budget by the difference. That
+  holds for every page already let in: about 42 with the defaults, and in
+  a small budget 16 or twice the concurrency. So an unread stream whose
+  answers take 6.5 MB each held 260 MiB with the default budget of
+  128 MiB, and 792 MiB at a concurrency of 64.
 - **The server's budget** counts images only, until they are answered.
   Were unread answers in it too, a few clients that do not read would stop
-  the streams of all others.
+  the streams of all others. The page a stream has read and holds until
+  there is room is in neither budget, so each stream can have one more
+  image (up to `GRPC_VLM_MAX_PAGE_BYTES`) in memory.
+
+`POST /v1/convert` answers with one body, so its events are "written" into
+that body, which gives their share back at once. Every converted page is
+then in memory until the last one is done, and once more while the body is
+printed. Only `GRPC_VLM_MAX_PAGES` limits that. `/v1/convert/stream` writes
+to the connection and is held back like gRPC.
 
 A client must read events while it uploads. One that uploads a whole
 document first stops its own stream once the unread answers fill the

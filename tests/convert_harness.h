@@ -334,8 +334,10 @@ struct FakeVlm {
     std::string endpoint() const { return "http://127.0.0.1:" + std::to_string(port); }
 };
 
-inline bool wait_until(const std::function<bool()>& condition) {
-    for (int i = 0; i < 300; i++) {  // 3 s budget, ms-scale in practice
+// Waits for something that is ms-scale in practice. More `seconds` for real
+// work, which a loaded machine or a sanitizer slows down.
+inline bool wait_until(const std::function<bool()>& condition, int seconds = 3) {
+    for (int i = 0; i < seconds * 100; i++) {
         if (condition()) {
             return true;
         }
