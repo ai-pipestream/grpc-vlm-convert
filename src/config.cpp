@@ -1,8 +1,11 @@
 #include "config.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "vlm_client.h"
 
@@ -17,7 +20,9 @@ size_t configured_size(const char* name, size_t fallback, size_t minimum, size_t
     }
     char* end = nullptr;
     unsigned long long value = std::strtoull(raw, &end, 10);
-    if (end == raw || *end != '\0' || value < minimum || value > maximum) {
+    // strtoull reads "-1" as the largest number there is.
+    if (std::string_view(raw).contains('-') || end == raw || *end != '\0' ||
+        value < minimum || value > maximum) {
         throw std::invalid_argument(std::string(name) + " must be an integer between " +
                                     std::to_string(minimum) + " and " + std::to_string(maximum));
     }
@@ -132,6 +137,18 @@ Config load_config_from_env() {
                         config.max_page_bytes, kMaxBufferedBytes);
     config.vlm_timeout_seconds =
         configured_size("GRPC_VLM_VLM_TIMEOUT_SECONDS", config.vlm_timeout_seconds, 1, 86400);
+    config.retry.max_retries = static_cast<int>(configured_size(
+        "GRPC_VLM_MAX_RETRIES", static_cast<size_t>(config.retry.max_retries), 0, 1000));
+    // A base of 0 would retry a struggling endpoint without a pause.
+    constexpr size_t kMaxDelayMs = 3600 * 1000;
+    config.retry.base = std::chrono::milliseconds(
+        configured_size("GRPC_VLM_RETRY_BASE_MS", static_cast<size_t>(config.retry.base.count()),
+                        1, kMaxDelayMs));
+    config.retry.max = std::chrono::milliseconds(configured_size(
+        "GRPC_VLM_RETRY_MAX_MS",
+        std::max(static_cast<size_t>(config.retry.max.count()),
+                 static_cast<size_t>(config.retry.base.count())),
+        static_cast<size_t>(config.retry.base.count()), kMaxDelayMs));
     config.metrics_interval_seconds = configured_size(
         "GRPC_VLM_METRICS_INTERVAL_SECONDS", config.metrics_interval_seconds, 0, 86400);
     config.health_probe_seconds = configured_size(

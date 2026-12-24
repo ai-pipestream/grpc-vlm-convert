@@ -8,9 +8,29 @@
 #include <string_view>
 #include <vector>
 
+#include "retry_policy.h"
 #include "secret.h"
 
 namespace vlm {
+
+// What one attempt says about the endpoint.
+enum class EndpointSign {
+    // Nothing: the attempt was cut short before the endpoint replied.
+    kNothing,
+    // Nothing was up to answer: 502, 503 or 504.
+    kDown,
+    // The same without a connection, so nothing can have worked on it.
+    kNoConnection,
+    // Something was up and did not convert the page: any other status, or a
+    // connection that was made and then lost.
+    kUp,
+    // A 200.
+    kAnswered,
+};
+
+constexpr bool says_down(EndpointSign sign) {
+    return sign == EndpointSign::kDown || sign == EndpointSign::kNoConnection;
+}
 
 // One page's call to the VLM endpoint.
 struct VlmCall {
@@ -62,6 +82,14 @@ struct VlmCall {
     // Wall-clock budget for the whole call in seconds: every attempt and
     // every backoff sleep together, not each socket read.
     long timeout_seconds = 300;
+    // How often and when a failed attempt is made again within that budget.
+    RetryPolicy retry{};
+    // Called before and after every attempt, by the thread that makes it.
+    // attempt_ended gets what the attempt says about the endpoint; true
+    // makes an attempt that found it down the last one. Other failures keep
+    // their retries. Either may be empty.
+    std::function<void()> attempt_started{};
+    std::function<bool(EndpointSign)> attempt_ended{};
     // Sent as "Authorization: Bearer <key>" when set. The service sets it
     // only for the endpoint the operator configured, never for one a
     // request named.
@@ -121,6 +149,11 @@ struct VlmResult {
     std::string error;
     // Why the call failed; kNone when ok.
     VlmFailure failure = VlmFailure::kNone;
+    // True when nothing was up to answer the call: its last attempt could
+    // not connect, or was answered 502, 503 or 504. An attempt that the end
+    // of the budget cut short says nothing, so the one before it counts. Not
+    // set for a connection that was made and then lost.
+    bool endpoint_down = false;
     // With kHttpStatus: the status of the last reply, and what its body
     // said went wrong. The message is the OpenAI error object's
     // ("error.message") or what other servers send in its place (an
@@ -175,19 +208,21 @@ struct VlmResult {
 
 // Posts one chat completion to the endpoint (VlmCall::endpoint lists the
 // shapes it takes) with the page image inline as a data URL. Blocking;
-// meant for the worker pool. Retries like docling's
-// api_image_request: up to 5 retries with exponential backoff (100ms
-// base) on HTTP 429/500/502/503/504 and on connect-level transport
-// failures (vLLM still starting); other statuses, and 200s that do not
-// parse, fail without a retry. timeout_seconds bounds the whole call,
-// retries and backoff included, and an endpoint that drips bytes cannot
-// stretch it. When the caller's probe turns true the call ends at once,
-// mid-attempt included (the in-flight socket is shut down), and nothing
-// more is sent.
+// meant for the worker pool. Retries HTTP 429/500/502/503/504 and
+// connect-level transport failures (vLLM still starting) on
+// VlmCall::retry's schedule; other statuses, and 200s that do not parse,
+// fail without a retry. A reply's Retry-After replaces the computed wait,
+// and one that does not fit what is left of the budget fails the call at
+// once for a 429 and is passed over for the others. timeout_seconds bounds
+// the whole call, retries and backoff included, and an endpoint that drips
+// bytes cannot stretch it. When the caller's probe turns true the call ends
+// at once, mid-attempt included (the in-flight socket is shut down), and
+// nothing more is sent.
 VlmResult generate(const VlmCall& call);
 
-// Test hook: overrides the retry backoff base delay in milliseconds.
-// Tests set this to 0 so persistent-failure cases do not sleep ~3s.
+// Test hook: replaces RetryPolicy::base in every call, in milliseconds.
+// Tests set this to 0 so persistent-failure cases do not sleep; a negative
+// value gives each call its own base back.
 void set_retry_backoff_base_ms(long ms);
 
 // Validates an endpoint string enough to fail fast at startup and at RPC
@@ -205,6 +240,11 @@ std::string endpoint_error(const std::string& endpoint);
 // path prefix or query is a different endpoint. False when either does
 // not parse.
 bool same_endpoint(const std::string& left, const std::string& right);
+
+// One string for all spellings of an endpoint that same_endpoint takes for
+// one. For lookups only: it holds the path and the query, which may hold a
+// token, so it is never shown. Empty when the endpoint does not parse.
+std::string endpoint_key(const std::string& endpoint);
 
 // Where an endpoint lists its models: the route beside its chat
 // completions one ("/v1/models" under the same path prefix, the query

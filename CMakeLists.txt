@@ -128,6 +128,7 @@ target_link_libraries(vlm_proto PUBLIC grpc++)
 add_library(vlm_core STATIC
   src/config.cpp
   src/presets.cpp
+  src/retry_policy.cpp
   src/vlm_client.cpp
   src/endpoint_health.cpp
   src/http_gateway.cpp
@@ -174,6 +175,7 @@ if(BUILD_TESTING)
   set(GRPC_VLM_TESTS
     adversarial-test
     config-test
+    dead-endpoint-test
     docling-formats-test
     doctags-mapper-test
     endpoint-health-test

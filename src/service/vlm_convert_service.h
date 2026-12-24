@@ -6,6 +6,7 @@
 #include "ai/pipestream/vlm/v1/vlm_convert.grpc.pb.h"
 #include "config.h"
 #include "service/budget.h"
+#include "service/endpoint_watch.h"
 
 namespace vlm {
 
@@ -78,6 +79,7 @@ class VlmConvertServiceImpl final
     const Config& config_;
     Budget buffered_bytes_;
     Budget vlm_slots_;
+    EndpointActivities endpoint_activities_;
 };
 
 }  // namespace vlm

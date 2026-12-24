@@ -330,6 +330,8 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     std::mutex endpoint_failure_mutex;
     uint32_t endpoint_failed = 0;
     std::string first_endpoint_failure;
+    // Keeps a dead endpoint from costing every page its whole schedule.
+    EndpointWatch endpoint_watch(endpoint_activities_.of(endpoint_key(endpoint)));
     // Pages whose answer the model did not finish, whether they then mapped
     // or not.
     std::atomic<uint32_t> page_truncated{0};
@@ -372,6 +374,18 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         }
     });
 
+    // One call to the endpoint, with the retries that make sense by now.
+    auto call_endpoint = [&](VlmCall call) {
+        EndpointWatch::Call watched(endpoint_watch);
+        call.attempt_started = [&] { watched.attempt_started(); };
+        call.attempt_ended = [&](EndpointSign sign) { return watched.attempt_ended(sign); };
+        VlmResult result = generate(call);
+        if (result.endpoint_down) {
+            watched.failed();
+        }
+        return result;
+    };
+
     // One page through the model and the mapper. False when the page
     // emits nothing: the stream stopped while its call was in flight.
     auto convert_page = [&](PageJob& job, vlmv1::ConvertPagesResponse* event) {
@@ -409,12 +423,14 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         if (job.nemotron) {
             NemotronPassResult passed = run_nemotron_passes(
                 job.call, *job.nemotron,
-                [&](const std::vector<VlmCall>& calls) { return run_within_slots(calls, vlm_slots_); });
+                [&](const std::vector<VlmCall>& calls) {
+                    return run_within_slots(calls, vlm_slots_, call_endpoint);
+                });
             result = std::move(passed.result);
             shortfall = std::move(passed.shortfall);
             pass_warnings = std::move(passed.warnings);
         } else {
-            result = generate(job.call);
+            result = call_endpoint(job.call);
         }
         if (result.cancelled) {
             return false;  // cut short because nobody is waiting for it
@@ -770,6 +786,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                      .sampling = {},
                      .png = {},
                      .timeout_seconds = static_cast<long>(config_.vlm_timeout_seconds),
+                     .retry = config_.retry,
                      // The operator's key goes to the operator's endpoint
                      // only, never to one a request named.
                      .api_key = endpoint_override ? Secret() : config_.vlm_api_key,

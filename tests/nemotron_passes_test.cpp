@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -318,6 +319,12 @@ struct StageEndpoint {
     std::thread thread;
     int port = 0;
     std::string page_text = kPageText;
+    // Called for each request with its number, before it is answered. May
+    // block.
+    std::function<void(size_t request)> on_request;
+    // Says from the stage and the number of the request, from 1, whether
+    // it is answered 503.
+    std::function<bool(const std::string& stage, size_t request)> down;
     std::mutex mutex;
     std::vector<nlohmann::json> bodies;
     std::atomic<int> open{0};
@@ -332,11 +339,25 @@ struct StageEndpoint {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const nlohmann::json body = nlohmann::json::parse(request.body);
+            size_t number = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 bodies.push_back(body);
+                number = bodies.size();
+            }
+            if (on_request) {
+                on_request(number);
             }
             const bool crop = body.value("temperature", 0.0) == 0.1;
+            const bool detection = body.value("max_tokens", 0) == 4096;
+            if (down) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (down(crop ? "crop" : detection ? "detection" : "page", bodies.size())) {
+                    response.status = 503;
+                    open--;
+                    return;
+                }
+            }
             const nlohmann::json reply = {
                 {"choices",
                  {{{"message", {{"content", crop ? kCropText : page_text}}},
@@ -403,11 +424,197 @@ vlmv1::ConvertPagesResponse convert_one(vlm::VlmConvertServiceImpl& service,
 }
 
 // One double pass page through the service; returns its PageDocument.
-vlmv1::PageDocument convert_double_pass(vlm::VlmConvertServiceImpl& service) {
-    const vlmv1::ConvertPagesResponse event = convert_one(
-        service, nemotron_options(vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE), gray_page(1000, 800));
+// crop_batch is how many crops go out side by side, 0 for the default of 8.
+vlmv1::PageDocument convert_double_pass(vlm::VlmConvertServiceImpl& service,
+                                        uint32_t crop_batch = 0) {
+    vlmv1::ConvertOptions options = nemotron_options(vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE);
+    options.mutable_nemotron_parse()->set_crop_batch_size(crop_batch);
+    const vlmv1::ConvertPagesResponse event = convert_one(service, options, gray_page(1000, 800));
     require(event.has_page_document(), "double pass: the page maps");
     return event.page_document();
+}
+
+// `count` pages, each a double or triple pass, through the service one after
+// another; returns every page's final event.
+std::vector<vlmv1::ConvertPagesResponse> convert_pages(
+    vlm::VlmConvertServiceImpl& service, vlmv1::NemotronParsePasses passes, uint32_t count) {
+    uint32_t next = 0;
+    std::vector<vlmv1::ConvertPagesResponse> answers;
+    std::atomic<size_t> answered{0};
+    const grpc::Status status = service.ConvertPagesCore(
+        [&](vlmv1::ConvertPagesRequest* request) {
+            request->Clear();
+            if (next == 0) {
+                *request->mutable_options() = nemotron_options(passes);
+            } else if (next <= count) {
+                while (answered.load() < next - 1) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                *request->mutable_page_image() = gray_page(1000, 800);
+                request->mutable_page_image()->set_page_no(next);
+            } else {
+                return false;
+            }
+            next++;
+            return true;
+        },
+        [&](const vlmv1::ConvertPagesResponse& event) {
+            if (event.has_page_document() || event.has_page_raw()) {
+                answers.push_back(event);
+                answered++;
+            }
+            return true;
+        },
+        nullptr);
+    require(answers.size() == count, "every page is answered: " + std::to_string(answers.size()) +
+                                         ", " + status.error_message());
+    return answers;
+}
+
+// Three pages through an endpoint that fails some of the calls, one call at
+// a time.
+std::vector<vlmv1::ConvertPagesResponse> convert_through(StageEndpoint* endpoint,
+                                                         vlmv1::NemotronParsePasses passes) {
+    for (const char* top : {"0.55", "0.7", "0.85"}) {
+        endpoint->page_text += std::string("\n<x_0.1><y_") + top + ">" + kPageTable +
+                               "<x_0.6><y_0.95><class_Table>";
+    }
+    endpoint->start();
+    vlm::Config config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(endpoint->port);
+    config.concurrency = 1;
+    config.max_inflight = 1;
+    config.retry = {.max_retries = 3,
+                    .base = std::chrono::milliseconds(1),
+                    .max = std::chrono::milliseconds(1)};
+    vlm::VlmConvertServiceImpl service(config);
+    return convert_pages(service, passes, 3);
+}
+
+// Crop calls count toward a dead endpoint as page calls do: when it dies
+// after a page's own call, four calls make all their attempts and the rest
+// one each.
+void verify_an_endpoint_that_dies_during_the_passes() {
+    StageEndpoint endpoint;
+    endpoint.down = [](const std::string&, size_t request) { return request > 1; };
+    const auto answers = convert_through(&endpoint, vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE);
+    require(answers[0].has_page_document() && answers[0].page_document().warnings_size() == 1,
+            "the page keeps its own text, with a warning");
+    const std::string& warning = answers[0].page_document().warnings(0).message();
+    const size_t crops = std::stoul(warning);
+    require(crops >= 4 && warning.contains(std::format("{0} of {0} region crops", crops)),
+            "every crop failed: " + warning);
+    require(endpoint.bodies.size() == 1 + 4 * 4 + (crops - 4) + 2,
+            "four calls find the endpoint down: " + std::to_string(endpoint.bodies.size()));
+    require(answers[1].page_raw().error().contains("HTTP 503") && answers[2].has_page_raw(),
+            "the pages after it make one attempt: " + answers[1].page_raw().error());
+}
+
+// One crop that is always refused costs only itself.
+void verify_a_refused_crop_costs_only_itself() {
+    StageEndpoint endpoint;
+    endpoint.down = [](const std::string&, size_t request) { return request >= 3 && request < 7; };
+    const auto answers = convert_through(&endpoint, vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE);
+    for (const auto& answer : answers) {
+        require(answer.has_page_document(), "every page converts");
+    }
+    require(answers[0].page_document().warnings_size() == 1 &&
+                answers[0].page_document().warnings(0).message().starts_with("1 of ") &&
+                answers[1].page_document().warnings_size() == 0 &&
+                answers[2].page_document().warnings_size() == 0,
+            "only the refused crop is missing");
+}
+
+// An endpoint with room for one call works on the first crop and refuses the
+// seven that go out beside it, for four rounds of crops, which is all the
+// patience a stream has. The crops after those must still keep their
+// retries: the first one is still being worked on.
+void verify_crops_refused_by_a_busy_endpoint() {
+    constexpr size_t kAttempts = 4;
+    constexpr size_t kRefused = 7 * 4;
+    constexpr size_t kCrops = 1 + kRefused + 7;
+    StageEndpoint endpoint;
+    endpoint.page_text.clear();
+    for (size_t i = 0; i < kCrops; i++) {
+        const double left = 0.1 + 0.4 * static_cast<double>(i % 2);
+        const double top = 0.04 + 0.05 * static_cast<double>(i / 2);
+        endpoint.page_text += std::format(
+            "<x_{:.1f}><y_{:.2f}>{}<x_{:.1f}><y_{:.2f}><class_Table>\n", left, top, kPageTable,
+            left + 0.3, top + 0.04);
+    }
+    // The page, the first crop, the refused ones with all their attempts,
+    // then one attempt each of the last seven.
+    constexpr size_t kRelease = 2 + kRefused * kAttempts + 7;
+    std::atomic<bool> released{false};
+    std::atomic<bool> gave_up_waiting{false};
+    std::atomic<size_t> seen{0};
+    endpoint.on_request = [&](size_t request) {
+        seen = std::max(seen.load(), request);
+        if (request == 2) {
+            for (int i = 0; i < 3000 && seen.load() < kRelease; i++) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            gave_up_waiting = seen.load() < kRelease;
+            released = true;
+        }
+    };
+    endpoint.down = [&](const std::string&, size_t request) { return request > 2 && !released; };
+    endpoint.start();
+    vlm::Config config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(endpoint.port);
+    config.concurrency = 1;
+    config.max_inflight = 8;
+    config.retry = {.max_retries = kAttempts - 1,
+                    .base = std::chrono::milliseconds(100),
+                    .max = std::chrono::milliseconds(100)};
+    vlm::VlmConvertServiceImpl service(config);
+    const vlmv1::PageDocument page = convert_double_pass(service, kCrops);
+    require(!gave_up_waiting, "the last crops were refused too: " + std::to_string(seen.load()));
+    require(page.warnings_size() == 1, "the refused crops are missing");
+    const std::string& warning = page.warnings(0).message();
+    // On a busy machine the crops do not keep step, and one more may be out
+    // of attempts when the endpoint gets room.
+    require(warning.contains(std::format(" of {} region crops", kCrops)) &&
+                std::stoul(warning) >= kRefused - 3 && std::stoul(warning) <= kRefused + 3,
+            "only the crops that found no room are missing: " + warning);
+    require(service.vlm_slots().in_use() == 0, "every slot is given back");
+}
+
+// The crops of a page go out side by side, so when the endpoint restarts
+// under them they all fail in the time that one call waits. The next page
+// must keep its retries, and converts once the endpoint is back.
+void verify_a_restart_during_the_crops() {
+    constexpr size_t kAttempts = 4;
+    // After the first page's own call: its eight crops with all their
+    // attempts, then two attempts of the next page.
+    constexpr size_t kBack = 1 + 8 * kAttempts + 2;
+    StageEndpoint endpoint;
+    endpoint.page_text.clear();
+    for (int i = 0; i < 8; i++) {
+        endpoint.page_text += std::format("<x_0.1><y_{:.2f}>{}<x_0.3><y_{:.2f}><class_Table>\n",
+                                          0.1 * i + 0.05, kPageTable, 0.1 * i + 0.13);
+    }
+    endpoint.down = [](const std::string&, size_t request) {
+        return request > 1 && request <= kBack;
+    };
+    endpoint.start();
+    vlm::Config config;
+    config.endpoint = "http://127.0.0.1:" + std::to_string(endpoint.port);
+    config.concurrency = 1;
+    config.max_inflight = 8;
+    config.retry = {.max_retries = kAttempts - 1,
+                    .base = std::chrono::milliseconds(20),
+                    .max = std::chrono::milliseconds(20)};
+    vlm::VlmConvertServiceImpl service(config);
+    const auto answers = convert_pages(service, vlmv1::NEMOTRON_PARSE_PASSES_DOUBLE, 3);
+    require(answers[0].has_page_document() && answers[0].page_document().warnings_size() == 1 &&
+                answers[0].page_document().warnings(0).message().starts_with("8 of 8 "),
+            "the restart costs the first page its crops");
+    for (const size_t later : {1, 2}) {
+        require(answers[later].has_page_document() &&
+                    answers[later].page_document().warnings_size() == 0,
+                "the pages after it convert: " + answers[later].page_raw().error());
+    }
 }
 
 void verify_service_runs_the_passes() {
@@ -535,6 +742,10 @@ int main() {
         verify_merge_reports_what_it_reads_past();
         verify_options();
         verify_service_runs_the_passes();
+        verify_an_endpoint_that_dies_during_the_passes();
+        verify_a_refused_crop_costs_only_itself();
+        verify_crops_refused_by_a_busy_endpoint();
+        verify_a_restart_during_the_crops();
         verify_crops_stay_within_the_inflight_cap();
         verify_single_pass_matches_docling();
         verify_page_size_from_png_header();

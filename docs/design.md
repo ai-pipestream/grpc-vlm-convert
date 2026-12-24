@@ -528,12 +528,57 @@ prints the same count as `pages{truncated=}`.
 
 ### Retries
 
-The HTTP client retries a page's VLM call up to 5 times with
-exponential backoff (100 ms base: 0.1 s, 0.2 s, 0.4 s, ...) on HTTP
-429/500/502/503/504 and on connect-level transport failures (connection
-refused while the VLM server starts). Other statuses, and 200s that do
-not parse, fail without a retry, so a persistently failing page
-surfaces as a failed `PageRaw` after 6 attempts total. A 200 is read
+The HTTP client retries a page's VLM call up to 8 times
+(`GRPC_VLM_MAX_RETRIES`) on HTTP 429/500/502/503/504 and on connect-level
+transport failures (connection refused while the VLM server starts). A
+model that is loading needs far longer than a few quick retries, so the
+wait starts at 0.5 s and doubles up to 10 s, about 45 s in total. A reply's
+`Retry-After` (seconds, or an HTTP date in the form servers must send, read
+against the reply's own `Date`) replaces that wait, and is never shorter
+than the first one. When it does not fit what is left of the page's budget,
+a 429 fails the page at once instead of holding its in-flight slot, and a
+5xx keeps the schedule. Other statuses, and 200s that do not parse, fail
+without a retry, so a persistently failing page surfaces as a failed
+`PageRaw` after 9 attempts total.
+
+A dead endpoint does not cost that schedule once per page
+(`service/endpoint_watch.h`). Every page calls the endpoint. When one call
+has found it down (no connection, or 502, 503 or 504, on the last attempt)
+and nothing has answered meanwhile, the others make no more retries while
+it is down: each costs one failed attempt, which is the
+connect timeout of 10 s when the host does not even refuse. The first
+other reply brings the retries back, so a page that always fails costs
+only itself, and an endpoint that comes back is found by the next page. A
+stream that has had a 200 waits through four such calls one after the
+other, about 3 minutes with the defaults, because its pages would be missing
+from a document that otherwise converted. Calls that ran side by side count
+as one: they all waited through the same stretch of time.
+
+An endpoint that is busy refuses pages too, and what tells the two apart is
+the request it is working on. So no page gives up its retries while an older
+request, of any stream of this process, is still in flight, and when that one
+gets a reply, the calls that failed beside it are forgotten. A request that
+the model never finishes gets no reply: the page's budget cuts it, or a proxy
+in between says 504. What gives it away is that it was held far longer than a
+refusal takes (more than 10 times the quickest since the last reply, and 1
+s), and then the count starts again as after a reply, also when the quick
+refusal comes after it. An attempt that found no connection was not worked
+on, however long that took: a server that refuses connections and later lets
+them time out is dead. A connection refused at once is a quick refusal all
+the same, because a busy endpoint may refuse those too. The price is that a
+dead endpoint behind a proxy that says 504 slowly for some pages and refuses
+others at once makes every page wait through all its retries, which is slower
+than the shorter schedule before this rule. An endpoint that goes on with a
+page after its request was cut, and has no room for another one until then,
+looks dead when that takes longer than the retries of one call. What another
+process sends to the same endpoint is not seen: while an endpoint has no room
+for this one at all, it looks dead from here. The calls of a Nemotron double
+or triple pass count like page calls, and a page's crops, which go out side
+by side, as one. A 429, a 500, a refusal and a connection lost during a call
+are signs that the endpoint is up. Any other request cut short by the end of
+its budget says nothing, and the reply before it counts.
+
+A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
 is an inference error that names the refusal text; otherwise a non-empty
 `choices[0].message.content` is the answer; otherwise the first non-empty
@@ -675,6 +720,11 @@ other than DocLang is `INVALID_ARGUMENT`.
 - Endpoint 503 on page 2 → that page `PageRaw` / failure event, page 3
   still runs (`abort_on_error` false). The 503 is retried first (the
   client test counts the attempts), with test backoff pinned to zero.
+- The retry schedule: `Retry-After` in seconds and as a date, one past
+  the budget, the attempts and the time a persistent 503 costs. A dead
+  endpoint is found by the first pages of a ten-page stream and tried once
+  for each of the rest; one bad page, an endpoint busy with another stream
+  and one that comes back leave the other pages their retries.
 - No endpoint configured → `FAILED_PRECONDITION`.
 - Every way a page fails carries its `PageErrorCode`, an HTTP error its
   `endpoint_error`; a stream whose pages all failed at the endpoint

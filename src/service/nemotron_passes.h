@@ -73,7 +73,9 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
 // A CallBatch for the service: the first call runs on the slot the page
 // already holds, and up to one more call per in-flight slot that is free
 // right now runs beside it. It never waits for a slot, so a busy server
-// runs a page's crops one at a time instead of stalling.
-std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budget& slots);
+// runs a page's crops one at a time instead of stalling. `generate` makes one
+// call, from any of the threads.
+std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budget& slots,
+                                        const std::function<VlmResult(VlmCall)>& generate);
 
 }  // namespace vlm

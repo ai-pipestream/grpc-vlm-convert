@@ -19,14 +19,18 @@ namespace vlm {
 
 namespace {
 
-// Docling's api_image_request retry policy (urllib3 Retry): 5 retries,
-// exponential backoff with a 0.1s factor, on these statuses.
-constexpr int kMaxRetries = 5;
-std::atomic<long> g_backoff_base_ms{100};
+// Set by tests: replaces RetryPolicy::base in every call. Negative: unset.
+std::atomic<long> g_backoff_base_ms{-1};
 
+// The statuses that say "later" rather than "no".
 bool retryable_status(int status) {
     return status == 429 || status == 500 || status == 502 || status == 503 ||
            status == 504;
+}
+
+// The statuses that say the model behind the endpoint is not up.
+bool down_status(int status) {
+    return status >= 502 && status <= 504;
 }
 
 // Connect-level failures retry (connection refused while vLLM starts);
@@ -34,6 +38,19 @@ bool retryable_status(int status) {
 // connect=5 but read=0.
 bool retryable_transport(httplib::Error error) {
     return error == httplib::Error::Connection || error == httplib::Error::ConnectionTimeout;
+}
+
+// `cut` is true when the call tripped before the attempt was over.
+EndpointSign endpoint_sign(const httplib::Result& response, bool cut) {
+    if (response) {
+        return response->status == 200          ? EndpointSign::kAnswered
+               : down_status(response->status) ? EndpointSign::kDown
+                                               : EndpointSign::kUp;
+    }
+    if (retryable_transport(response.error())) {
+        return EndpointSign::kNoConnection;
+    }
+    return cut ? EndpointSign::kNothing : EndpointSign::kUp;
 }
 
 // An error reply past this size is not parsed: the reason a call failed
@@ -504,6 +521,14 @@ std::optional<ModelsRoute> models_route(const std::string& endpoint) {
     return ModelsRoute{.origin = parsed.origin, .target = path + "/models" + query};
 }
 
+std::string endpoint_key(const std::string& endpoint) {
+    ParsedEndpoint where;
+    if (!parse_endpoint(endpoint, &where).empty()) {
+        return "";
+    }
+    return where.host + ":" + std::to_string(where.port) + where.target;
+}
+
 bool same_endpoint(const std::string& left, const std::string& right) {
     ParsedEndpoint a, b;
     if (!parse_endpoint(left, &a).empty() || !parse_endpoint(right, &b).empty()) {
@@ -596,6 +621,15 @@ VlmResult generate(const VlmCall& call) {
                                         std::chrono::seconds(std::max(call.timeout_seconds, 0L)));
     httplib::Result response;
     int retries = 0;
+    RetryPolicy policy = call.retry;
+    if (const long base = g_backoff_base_ms.load(); base >= 0) {
+        policy.base = std::chrono::milliseconds(base);
+    }
+    // What the last attempt that found the endpoint down got: the status, or
+    // 0 for no connection.
+    int down_reply = 0;
+    // The wait the endpoint asked for, when the budget has no room for it.
+    std::optional<std::chrono::seconds> too_long;
     while (!guard.tripped()) {
         {
             // A fresh client per attempt: after a connect-level failure the
@@ -623,12 +657,21 @@ VlmResult generate(const VlmCall& call) {
             if (!guard.watch(&client)) {
                 break;
             }
+            if (call.attempt_started) {
+                call.attempt_started();
+            }
             // The upload hook stops a large page mid-send; the watchdog
             // covers the wait for the answer, where no bytes move.
             response = client.Post(where.target, headers, payload, "application/json",
                                    [&guard](size_t, size_t) { return !guard.tripped(); });
             guard.watch(nullptr);
         }
+        const EndpointSign sign = endpoint_sign(response, guard.tripped());
+        if (sign != EndpointSign::kNothing) {
+            result.endpoint_down = says_down(sign);
+            down_reply = response ? response->status : 0;
+        }
+        const bool leave_it = call.attempt_ended && call.attempt_ended(sign);
         // An answer that made it in is used even if the budget ran out
         // while it arrived.
         if (response && response->status == 200) {
@@ -639,14 +682,32 @@ VlmResult generate(const VlmCall& call) {
         }
         const bool retryable = response ? retryable_status(response->status)
                                         : retryable_transport(response.error());
-        if (!retryable || retries == kMaxRetries) {
+        if (!retryable || retries >= policy.max_retries ||
+            (result.endpoint_down && leave_it)) {
             break;
         }
+        std::chrono::milliseconds delay = backoff_delay(policy, retries + 1);
+        if (response) {
+            // The endpoint knows when it will be ready. "Now" still waits
+            // the base delay, so a retry never follows without a pause.
+            const auto asked = retry_after_delay(response->get_header_value("Retry-After"),
+                                                 response->get_header_value("Date"),
+                                                 std::chrono::system_clock::now());
+            const auto wait =
+                std::max<std::chrono::milliseconds>(asked.value_or(std::chrono::seconds(0)),
+                                                    policy.base);
+            if (asked && wait < guard.remaining()) {
+                delay = wait;
+            } else if (asked && response->status == 429) {
+                // A limit that ends after the budget does: fail now instead
+                // of holding the page's slot for a retry that cannot be
+                // sent. A 5xx only guesses, and keeps the schedule above.
+                too_long = asked;
+                break;
+            }
+        }
         retries++;
-        // Exponential backoff like urllib3: base * 2^(retries-1) —
-        // 0.1s, 0.2s, 0.4s, ... at the default base.
-        const long delay_ms = g_backoff_base_ms.load() << (retries - 1);
-        if (delay_ms > 0 && !guard.sleep_for(std::chrono::milliseconds(delay_ms))) {
+        if (delay.count() > 0 && !guard.sleep_for(delay)) {
             break;
         }
     }
@@ -661,6 +722,11 @@ VlmResult generate(const VlmCall& call) {
                            " s budget";
             if (retries > 0) {
                 result.error += " after " + std::to_string(retries + 1) + " attempts";
+            }
+            if (result.endpoint_down) {
+                result.error += down_reply != 0
+                                    ? " (the last reply was HTTP " + std::to_string(down_reply) + ")"
+                                    : " (it could not connect)";
             }
         }
         return result;
@@ -685,6 +751,11 @@ VlmResult generate(const VlmCall& call) {
             if (result.endpoint_message_truncated) {
                 result.error += " [cut]";
             }
+        }
+        if (too_long) {
+            result.error += " (it asked for a retry after " + std::to_string(too_long->count()) +
+                            " s, past what is left of the call's " +
+                            std::to_string(call.timeout_seconds) + " s budget)";
         }
         return result;
     }

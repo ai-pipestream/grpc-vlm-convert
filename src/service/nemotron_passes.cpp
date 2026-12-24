@@ -251,7 +251,8 @@ NemotronPassResult run_nemotron_passes(const VlmCall& page, const NemotronPasses
     return finished(std::move(result), std::move(shortfall), std::move(warnings));
 }
 
-std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budget& slots) {
+std::vector<VlmResult> run_within_slots(const std::vector<VlmCall>& calls, Budget& slots,
+                                        const std::function<VlmResult(VlmCall)>& generate) {
     std::vector<VlmResult> results(calls.size());
     std::vector<Lease> extra;
     while (extra.size() + 1 < calls.size()) {
