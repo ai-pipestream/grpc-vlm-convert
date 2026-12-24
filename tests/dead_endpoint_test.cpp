@@ -326,7 +326,8 @@ class OneAtATime {
 void verify_a_busy_endpoint_that_refuses_connections_is_not_dead() {
     FakeVlm fake;
     fake.hold_limit_ms = 2500;
-    fake.works_on_ms = 400;
+    // Longer than what is left of page 1's budget after its 504.
+    fake.works_on_ms = 1000;
     fake.start();
     OneAtATime way(fake);
     vlm::set_retry_backoff_base_ms(50);
