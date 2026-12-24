@@ -97,6 +97,10 @@ struct FakeVlm {
     // A proxy in between answers 504 for a HOLD page after this long; 0 is
     // no limit.
     std::atomic<int> hold_limit_ms{0};
+    // Lets no other page be answered before a HOLD page is there.
+    std::atomic<bool> hold_first{false};
+    // Requests refused for want of room.
+    std::atomic<long> refused{0};
     // How long the model works on, and has no room, after the caller of a
     // HOLD page or the proxy gave up on it.
     std::atomic<int> works_on_ms{0};
@@ -150,9 +154,15 @@ struct FakeVlm {
             require(url.starts_with(prefix), "image arrives as a data URL");
             const std::string png = base64_decode(url.substr(prefix.size()));
 
+            while (hold_first.load() && !png.contains("HOLD") && holding.load() == 0 &&
+                   !hold_released.load() && !request.is_connection_closed()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
             const auto arrived = std::chrono::steady_clock::now();
             if (!png.contains("HOLD") && ((capacity > 0 && open > capacity) ||
                                           arrived < no_room_until.load())) {
+                refused++;
                 response.status = 503;
                 response.set_header("Retry-After", "3600");
                 return;

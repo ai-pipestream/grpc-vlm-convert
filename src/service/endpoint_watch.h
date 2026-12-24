@@ -26,7 +26,7 @@ struct EndpointActivity {
     uint64_t next_attempt = 0;
     // Attempts that found the endpoint up.
     uint64_t answers = 0;
-    // Since the last reply other than a refusal, of the attempts that were not
+    // Since the endpoint was last seen up, of the attempts that were not
     // without a connection: the quickest refusal, and the longest that one was
     // held before it was refused or cut.
     std::optional<std::chrono::steady_clock::duration> quickest_refusal;
@@ -178,6 +178,7 @@ class EndpointWatch {
         const Clock::duration refusal = activity.quickest_refusal.value_or(Clock::duration{});
         if (activity.longest_held > kWorkedOnFactor * refusal + kWorkedOnMargin) {
             activity.answers++;
+            activity.quickest_refusal.reset();
             activity.longest_held = {};
         }
     }

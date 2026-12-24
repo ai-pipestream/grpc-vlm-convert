@@ -94,6 +94,10 @@ void verify_retry_policy() {
     require(vlm::load_config_from_env().retry.max == milliseconds(30000), "explicit longest wait");
     require(rejects("GRPC_VLM_RETRY_BASE_MS", "0"), "retrying without a pause is refused");
     require(rejects("GRPC_VLM_MAX_RETRIES", "-1"), "a negative count is refused");
+    require(rejects("GRPC_VLM_MAX_RETRIES", "1001"), "so is one that never ends");
+    require(rejects("GRPC_VLM_RETRY_BASE_MS", "3600001") &&
+                rejects("GRPC_VLM_RETRY_MAX_MS", "3600001"),
+            "and a wait of more than an hour");
     clear_env();
 }
 

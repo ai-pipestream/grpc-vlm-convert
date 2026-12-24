@@ -129,18 +129,15 @@ void verify_any_other_result_keeps_the_stream_going(FakeVlm* fake) {
 void verify_a_busy_endpoint_is_not_dead() {
     FakeVlm fake;
     fake.capacity = 1;
+    fake.hold_first = true;
     fake.start();
     vlm::set_retry_backoff_base_ms(50);
     TestServer server(config_for(fake.endpoint(), 2));
     std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
     pages[0] = page(1, "HOLD1");
     std::jthread release([&] {
-        // From when page 1 is held: three pages with all their attempts, and
-        // one or two of the page after them. Pages that were there before
-        // page 1 convert.
-        wait_until([&] { return fake.holding.load() == 1; });
-        const long before = fake.calls.load();
-        wait_until([&] { return fake.calls.load() >= before + 3 * 4 + 1; });
+        // Three pages with all their attempts, and one of the page after them.
+        wait_until([&] { return fake.refused.load() >= 3 * 4 + 1; });
         fake.hold_released = true;
     });
     const Collected out = convert(server.channel, doctags_options(), pages);
@@ -416,6 +413,12 @@ void verify_endpoint_watch() {
         attempt(call, EndpointSign::kDown);
         call.failed();
     };
+    // A call that fails after one attempt held for this many seconds.
+    const auto fail_after = [&](EndpointWatch& watch, double seconds) {
+        Call call(watch);
+        held(call, EndpointSign::kDown, seconds);
+        call.failed();
+    };
     const auto down = [&](EndpointWatch& watch) {
         Call call(watch);
         return attempt(call, EndpointSign::kDown);
@@ -466,12 +469,7 @@ void verify_endpoint_watch() {
         // The slow one first: nothing tells it from a dead proxy until the
         // endpoint refuses another page at once.
         EndpointWatch watch(activities.of("a"));
-        const auto fail_slowly = [&](double seconds) {
-            Call call(watch);
-            held(call, EndpointSign::kDown, seconds);
-            call.failed();
-        };
-        fail_slowly(60);
+        fail_after(watch, 60);
         {
             Call next(watch);
             require(held(next, EndpointSign::kDown, 60), "a proxy that has nothing behind it");
@@ -482,6 +480,20 @@ void verify_endpoint_watch() {
         require(!down(watch), "a quick refusal shows that the slow ones were worked on");
         fail(watch);
         require(down(watch), "and that counts once");
+    }
+    {
+        // The same behind a proxy: it says 502 at once while the server shuts
+        // down, and 504 after a while once its host is gone. The first slow
+        // one looks like work, and after it only slow ones count.
+        EndpointWatch watch(activities.of("a"));
+        Call page(watch);
+        held(page, EndpointSign::kDown, 0);
+        held(page, EndpointSign::kDown, 10);
+        fail_after(watch, 10);
+        for (int i = 0; i < 3; i++) {
+            Call next(watch);
+            require(held(next, EndpointSign::kDown, 10), "a proxy that only says 504 is dead");
+        }
     }
     {
         // A server that is shut down refuses connections at once, and later
