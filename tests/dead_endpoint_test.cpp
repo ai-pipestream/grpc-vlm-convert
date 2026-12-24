@@ -1,12 +1,11 @@
 // A stream against a VLM endpoint that is down, end to end over gRPC
-// loopback: its first pages find that out, the rest is answered without a
-// call, and an endpoint that is busy or comes back is not taken for a dead
-// one.
+// loopback: its first pages find that out, the rest make one attempt each,
+// and an endpoint that is busy, refuses one page or comes back is not taken
+// for a dead one.
 
-#include <atomic>
 #include <chrono>
 #include <exception>
-#include <functional>
+#include <optional>
 #include <print>
 #include <string>
 #include <thread>
@@ -37,8 +36,8 @@ std::vector<vlmv1::PageImage> ten_pages(const std::string& marker) {
     return all;
 }
 
-// The first pages find a dead endpoint; the rest are answered without a
-// call, so that a long document does not repeat every page's retries.
+// The first pages find a dead endpoint; the rest make one attempt each, so
+// that a long document does not repeat every page's retries.
 void verify_dead_endpoint_is_found_once(FakeVlm* fake) {
     TestServer server(config_for(fake->endpoint(), 2));
     fake->calls = 0;
@@ -46,15 +45,12 @@ void verify_dead_endpoint_is_found_once(FakeVlm* fake) {
     require(out.status.error_code() == grpc::StatusCode::UNAVAILABLE &&
                 out.status.error_message().contains("HTTP 503"),
             "a dead endpoint ends the stream UNAVAILABLE: " + out.status.error_message());
-    require(fake->calls.load() <= 2 * 4,
-            "only the first pages reached the endpoint: " + std::to_string(fake->calls.load()));
+    // A third page may start between the ends of the first two.
+    require(fake->calls.load() >= 2 * 4 + 8 && fake->calls.load() <= 3 * 4 + 7,
+            "only the first pages were tried again: " + std::to_string(fake->calls.load()));
     require(out.raws.size() == 10 && out.got_complete && out.complete_last &&
                 out.complete.pages_started() == 10 && out.complete.pages_failed() == 10,
             "every page is answered and counted");
-    require(out.raws.back().error_code() == vlmv1::PAGE_ERROR_CODE_ENDPOINT_UNREACHABLE &&
-                out.raws.back().error().contains("not tried") &&
-                out.raws.back().error().contains("HTTP 503"),
-            "a page that was not tried says so: " + out.raws.back().error());
     require(server.service->unavailable.load() == 1 && server.service->converted.load() == 0,
             "the stream counts as unavailable");
 
@@ -66,13 +62,40 @@ void verify_dead_endpoint_is_found_once(FakeVlm* fake) {
             "abort_on_error still ends ABORTED: " + out.status.error_message());
     server.stop();
 
-    // Nothing listening is the same as a 503.
-    TestServer unreachable(config_for("http://127.0.0.1:1", 2));
+    // Nothing listening is the same as a 503. With the retries of every
+    // page this would take 10 * 1.5 s.
+    vlm::Config config = config_for("http://127.0.0.1:1", 1);
+    vlm::set_retry_backoff_base_ms(500);
+    config.retry.max = std::chrono::milliseconds(500);
+    TestServer unreachable(config);
+    const auto started = std::chrono::steady_clock::now();
     out = convert(unreachable.channel, doctags_options(), ten_pages("PAGE"));
+    vlm::set_retry_backoff_base_ms(0);
     require(out.status.error_code() == grpc::StatusCode::UNAVAILABLE && out.raws.size() == 10 &&
-                out.raws.back().error().contains("not tried"),
+                std::chrono::steady_clock::now() - started < std::chrono::seconds(8),
             "an unreachable endpoint is found once too: " + out.status.error_message());
     unreachable.stop();
+}
+
+// A page that the endpoint always refuses costs only itself, wherever it is
+// and however few pages go out at once.
+void verify_a_bad_page_costs_only_itself(FakeVlm* fake) {
+    struct Case {
+        size_t concurrency;
+        std::vector<int> bad;
+    };
+    for (const Case& c : {Case{1, {1}}, Case{1, {5}}, Case{2, {1, 2}}, Case{1, {3, 4, 5}}}) {
+        TestServer server(config_for(fake->endpoint(), c.concurrency));
+        std::vector<vlmv1::PageImage> pages = ten_pages("PAGE");
+        for (const int number : c.bad) {
+            pages[static_cast<size_t>(number) - 1] = page(number, "FAIL");
+        }
+        const Collected out = convert(server.channel, doctags_options(), pages);
+        require(out.status.ok() && out.raws.size() == c.bad.size() &&
+                    out.documents.size() == 10 - c.bad.size(),
+                "the other pages convert: " + std::to_string(out.documents.size()));
+        server.stop();
+    }
 }
 
 // A page with any other result says that the endpoint is up, so the pages
@@ -119,13 +142,45 @@ void verify_a_busy_endpoint_is_not_dead() {
     vlm::set_retry_backoff_base_ms(0);
 }
 
-// A client that keeps its side open gets an answer for every page, and an
-// endpoint that comes back is found again.
-void verify_open_stream_and_recovery(FakeVlm* fake) {
-    vlm::Config config = config_for(fake->endpoint(), 1);
-    config.retry.base = std::chrono::milliseconds(1);
-    config.retry.max = std::chrono::milliseconds(200);
+// An endpoint that has no room for one stream because it works for another
+// is up. The second stream's first page uses up its retries, and the pages
+// after it must keep theirs.
+void verify_an_endpoint_busy_with_another_stream_is_not_dead() {
+    FakeVlm fake;
+    fake.capacity = 1;
+    fake.start();
+    vlm::set_retry_backoff_base_ms(50);
+    vlm::Config config = config_for(fake.endpoint(), 1);
+    config.retry.max_retries = 5;
+    config.retry.max = std::chrono::milliseconds(500);
     TestServer server(config);
+    std::jthread other([&] {
+        const Collected out = convert(server.channel, doctags_options(), {page(1, "HOLD")});
+        require(out.documents.size() == 1, "the page that kept the endpoint busy converts");
+    });
+    wait_until([&] { return fake.holding.load() == 1; });
+    std::this_thread::sleep_for(EndpointWatch::kOlder + std::chrono::milliseconds(100));
+    std::jthread release([&] {
+        // The page of the other stream, page 1 with all its attempts, and
+        // two attempts of page 2.
+        wait_until([&] { return fake.calls.load() >= 1 + 6 + 2; });
+        fake.hold_released = true;
+    });
+    const Collected out = convert(server.channel, doctags_options(), ten_pages("PAGE"));
+    release.join();
+    other.join();
+    require(out.status.ok() && out.documents.size() == 9 && out.raws.size() == 1,
+            "only the page that found no room fails: " + std::to_string(out.documents.size()) +
+                ", " + out.status.error_message());
+    server.stop();
+    fake.stop();
+    vlm::set_retry_backoff_base_ms(0);
+}
+
+// A client that keeps its side open gets an answer for every page, and an
+// endpoint that comes back is found again by the next page.
+void verify_open_stream_and_recovery(FakeVlm* fake) {
+    TestServer server(config_for(fake->endpoint(), 1));
     auto stub = vlmv1::VlmConvertService::NewStub(server.channel);
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(20));
@@ -133,122 +188,76 @@ void verify_open_stream_and_recovery(FakeVlm* fake) {
     vlmv1::ConvertPagesRequest request;
     *request.mutable_options() = doctags_options();
     stream->Write(request);
-    const auto send = [&](const vlmv1::PageImage& image) {
-        request.Clear();
-        *request.mutable_page_image() = image;
-        require(stream->Write(request), "the stream takes a page");
-    };
     Collected out;
     vlmv1::ConvertPagesResponse event;
-    const auto read_until = [&](size_t answers) {
-        while (out.raws.size() + out.documents.size() < answers && stream->Read(&event)) {
+    // The attempts that one more page costs.
+    const auto attempts = [&](int number, const char* marker) {
+        fake->calls = 0;
+        request.Clear();
+        *request.mutable_page_image() = page(number, marker);
+        require(stream->Write(request), "the stream takes a page");
+        while (out.raws.size() + out.documents.size() < static_cast<size_t>(number) &&
+               stream->Read(&event)) {
             consume(out, event, /*upload_done=*/false);
         }
-        require(out.raws.size() + out.documents.size() == answers,
-                std::to_string(answers) + " pages are answered while the client may send more");
+        require(out.raws.size() + out.documents.size() == static_cast<size_t>(number),
+                "a page is answered while the client may send more");
+        return fake->calls.load();
     };
-    fake->calls = 0;
-    send(page(1, "FAIL1"));
-    send(page(2, "FAIL2"));
-    read_until(2);
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    send(page(3, "FAIL3"));
-    read_until(3);
-    require(fake->calls.load() == 4 + 1, "a page that looks again makes one attempt: " +
-                                             std::to_string(fake->calls.load()));
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    send(page(4, "PAGE4"));
-    send(page(5, "PAGE5"));
-    read_until(5);
+    require(attempts(1, "FAIL") == 4, "the first page makes all its attempts");
+    require(attempts(2, "FAIL") == 1, "the next one makes one");
+    require(attempts(3, "PAGE") == 1 && out.documents.size() == 1, "the endpoint is back");
+    // Pages would now be missing from a document, so it takes four in a row.
+    for (int number = 4; number < 8; number++) {
+        require(attempts(number, "FAIL") == 4, "a stream with an answer is patient");
+    }
+    require(attempts(8, "FAIL") == 1, "but not for ever");
+    require(attempts(9, "PAGE") == 1 && attempts(10, "FAIL") == 4, "and it is up again");
     stream->WritesDone();
     while (stream->Read(&event)) {
         consume(out, event, /*upload_done=*/true);
     }
-    require(stream->Finish().ok() && out.documents.size() == 2 && out.complete.pages_failed() == 3,
+    require(stream->Finish().ok() && out.documents.size() == 2 && out.complete.pages_failed() == 8,
             "the pages after the endpoint came back convert");
     server.stop();
 }
 
-// Pages that wait for an in-flight slot learn what the page before them
-// found: they are not on their way to the endpoint yet.
-void verify_pages_that_wait_for_a_slot_are_not_tried(FakeVlm* fake) {
-    vlm::Config config = config_for(fake->endpoint(), 4);
-    config.max_inflight = 1;
-    TestServer server(config);
-    std::vector<vlmv1::PageImage> pages = ten_pages("FAIL");
-    fake->calls = 0;
-    Collected out = convert(server.channel, doctags_options(), pages);
-    require(fake->calls.load() == 4 && out.raws.size() == 10,
-            "one page finds the endpoint down for all: " + std::to_string(fake->calls.load()));
-
-    // Any one page may be the first to get the slot. The endpoint goes down
-    // after its answer.
-    std::atomic<bool> answered{false};
-    FakeVlm dies;
-    dies.start();
-    config.endpoint = dies.endpoint();
-    TestServer second(config);
-    dies.set_on_request([&] { dies.fail_all = answered.exchange(true); });
-    out = convert(second.channel, doctags_options(), ten_pages("PAGE"));
-    require(dies.calls.load() == 1 + 4 && out.documents.size() == 1 && out.raws.size() == 9,
-            "one page finds the endpoint down after an answer: " +
-                std::to_string(dies.calls.load()));
-    second.stop();
-    dies.stop();
-    server.stop();
-}
-
 // The watch on its own, where the order of events is exact.
-EndpointWatch::Ticket enter(EndpointWatch& watch, const std::function<bool()>& halted) {
-    for (;;) {
-        const EndpointWatch::Turn turn = watch.await_turn(halted);
-        if (turn == EndpointWatch::Turn::kHalted || turn == EndpointWatch::Turn::kSkip) {
-            return {turn};
-        }
-        const EndpointWatch::Ticket ticket = watch.enter();
-        if (ticket.admitted()) {
-            return ticket;
-        }
-    }
-}
-
 void verify_endpoint_watch() {
-    using Turn = EndpointWatch::Turn;
-    using Outcome = EndpointWatch::Outcome;
-    const auto running = [] { return false; };
-    const auto stopped = [] { return true; };
+    using std::chrono::milliseconds;
+    const auto start = EndpointWatch::Clock::now();
+    vlm::EndpointActivities activities;
     {
-        EndpointWatch watch(std::chrono::hours(1));
-        const auto first = enter(watch, running);
-        const auto second = enter(watch, running);
-        require(first.turn == Turn::kTry && second.turn == Turn::kTry, "the first pages are tried");
-        watch.leave(first, Outcome::kDown);
-        // Waits for the second page, which finds the endpoint up.
-        EndpointWatch::Ticket third;
-        std::jthread waiter([&] { third = enter(watch, running); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        watch.leave(second, Outcome::kNotDown);
-        waiter.join();
-        require(third.turn == Turn::kTry, "a page in flight can show that the endpoint is up");
-        const auto fourth = enter(watch, running);
-        watch.leave(third, Outcome::kNotDown);
-        watch.leave(fourth, Outcome::kDown);
-        const auto fifth = enter(watch, running);
-        require(fifth.turn == Turn::kTry, "a result from the same time says the endpoint was up");
-        watch.leave(fifth, Outcome::kDown);
-        require(enter(watch, running).turn == Turn::kSkip, "then it goes down");
-        require(enter(watch, stopped).turn == Turn::kHalted, "a stopped stream tries nothing");
+        EndpointWatch watch(activities.of("a"), 2);
+        const auto first = watch.begin(start);
+        const auto second = watch.begin(start + milliseconds(10));
+        watch.end(second, true);
+        require(!watch.is_down(), "one of two pages is not enough");
+        watch.end(first, true);
+        require(watch.is_down(), "calls that started together count, in any order");
+        const auto third = watch.begin(start);
+        watch.end(third, std::nullopt);
+        require(watch.is_down(), "a cancelled call says nothing");
+        watch.end(watch.begin(start), false);
+        require(!watch.is_down(), "any other result says that it is up");
     }
     {
-        EndpointWatch watch(std::chrono::milliseconds(0));
-        const auto first = enter(watch, running);
-        const auto second = enter(watch, running);
-        watch.leave(first, Outcome::kDown);
-        watch.leave(second, Outcome::kNoCall);
-        const auto probe = enter(watch, running);
-        require(probe.turn == Turn::kTryOnce, "one page looks if the endpoint is back");
-        watch.leave(probe, Outcome::kNotDown);
-        require(enter(watch, running).turn == Turn::kTry, "and then all are tried again");
+        EndpointWatch watch(activities.of("a"), 1);
+        EndpointWatch other(activities.of("a"), 1);
+        EndpointWatch elsewhere(activities.of("b"), 1);
+        const auto older = other.begin(start);
+        const auto refused = watch.begin(start + EndpointWatch::kOlder);
+        watch.end(refused, true);
+        require(!watch.is_down(), "the endpoint may be busy with an older call");
+        const auto during = watch.begin(start);
+        other.end(older, false);
+        watch.end(during, true);
+        require(!watch.is_down(), "it answered another stream during the call");
+        watch.end(watch.begin(start), true);
+        elsewhere.end(elsewhere.begin(start), false);
+        require(watch.is_down(), "another endpoint's answer says nothing");
+        other.end(other.begin(start), false);
+        require(!watch.is_down(), "another stream's answer brings the retries back");
     }
 }
 
@@ -262,9 +271,10 @@ int main() {
     try {
         verify_endpoint_watch();
         verify_dead_endpoint_is_found_once(&fake);
-        verify_pages_that_wait_for_a_slot_are_not_tried(&fake);
+        verify_a_bad_page_costs_only_itself(&fake);
         verify_any_other_result_keeps_the_stream_going(&fake);
         verify_a_busy_endpoint_is_not_dead();
+        verify_an_endpoint_busy_with_another_stream_is_not_dead();
         verify_open_stream_and_recovery(&fake);
     } catch (const std::exception& error) {
         std::println(stderr, "{}", error.what());

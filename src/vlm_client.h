@@ -65,6 +65,10 @@ struct VlmCall {
     long timeout_seconds = 300;
     // How often and when a failed attempt is made again within that budget.
     RetryPolicy retry{};
+    // Asked after an attempt that found the endpoint down
+    // (VlmResult::endpoint_down): true makes it the last one. Other failures
+    // keep their retries. Empty means never.
+    std::function<bool()> give_up_when_down{};
     // Sent as "Authorization: Bearer <key>" when set. The service sets it
     // only for the endpoint the operator configured, never for one a
     // request named.

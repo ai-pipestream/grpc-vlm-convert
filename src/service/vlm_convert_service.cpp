@@ -16,7 +16,6 @@
 #include <tuple>
 #include <vector>
 
-#include "endpoint_watch.h"
 #include "mapping/image_crop.h"
 #include "mapping/mapper.h"
 #include "nemotron_passes.h"
@@ -327,13 +326,13 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     std::atomic<uint32_t> ok{0};
     std::atomic<uint32_t> page_failed{0};
     // The failed pages the endpoint never answered (unreachable, timed
-    // out, an HTTP error), and what the first and the last of them reported.
+    // out, an HTTP error), and what the first of them reported.
     std::mutex endpoint_failure_mutex;
     uint32_t endpoint_failed = 0;
     std::string first_endpoint_failure;
-    std::string last_endpoint_failure;
     // Keeps a dead endpoint from costing every page its whole schedule.
-    EndpointWatch endpoint_watch(std::max(config_.retry.base, config_.retry.max));
+    EndpointWatch endpoint_watch(endpoint_activities_.of(endpoint_origin(endpoint)),
+                                 std::min(concurrency, config_.max_inflight));
     // Pages whose answer the model did not finish, whether they then mapped
     // or not.
     std::atomic<uint32_t> page_truncated{0};
@@ -376,11 +375,28 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         }
     });
 
+    // One call to the endpoint, with the retries that make sense by now.
+    auto call_endpoint = [&](VlmCall call) {
+        const EndpointWatch::Call watched = endpoint_watch.begin();
+        call.give_up_when_down = [&] { return endpoint_watch.is_down(); };
+        std::optional<bool> down;
+        VlmResult result;
+        try {
+            result = generate(call);
+            if (!result.cancelled) {
+                down = result.endpoint_down;
+            }
+        } catch (...) {
+            endpoint_watch.end(watched, down);
+            throw;
+        }
+        endpoint_watch.end(watched, down);
+        return result;
+    };
+
     // One page through the model and the mapper. False when the page
     // emits nothing: the stream stopped while its call was in flight.
-    // `endpoint` says what the page learned about the endpoint.
-    auto convert_page = [&](PageJob& job, vlmv1::ConvertPagesResponse* event,
-                            EndpointWatch::Outcome* endpoint) {
+    auto convert_page = [&](PageJob& job, vlmv1::ConvertPagesResponse* event) {
         mapping::PageContext page;
         page.page_no = job.image.page_no();
         page.width = job.image.width();
@@ -416,20 +432,13 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             NemotronPassResult passed = run_nemotron_passes(
                 job.call, *job.nemotron,
                 [&](const std::vector<VlmCall>& calls) {
-                    return run_within_slots(calls, vlm_slots_);
+                    return run_within_slots(calls, vlm_slots_, call_endpoint);
                 });
             result = std::move(passed.result);
             shortfall = std::move(passed.shortfall);
             pass_warnings = std::move(passed.warnings);
         } else {
-            result = generate(job.call);
-        }
-        if (result.endpoint_down) {
-            *endpoint = EndpointWatch::Outcome::kDown;
-            std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
-            last_endpoint_failure = result.error;
-        } else {
-            *endpoint = EndpointWatch::Outcome::kNotDown;
+            result = call_endpoint(job.call);
         }
         if (result.cancelled) {
             return false;  // cut short because nobody is waiting for it
@@ -614,58 +623,6 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         return true;
     };
 
-    // The event of a page that is not tried because the endpoint is down.
-    auto untried_page = [&](uint32_t page_no) {
-        vlmv1::ConvertPagesResponse event;
-        auto* raw = event.mutable_page_raw();
-        raw->set_page_no(page_no);
-        raw->set_error_code(vlmv1::PAGE_ERROR_CODE_ENDPOINT_UNREACHABLE);
-        std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
-        raw->set_error("not tried, because the endpoint was down for the pages before (last: " +
-                       last_endpoint_failure + ")");
-        endpoint_failed++;
-        return event;
-    };
-
-    // Counts a finished page and queues its event.
-    auto push_page = [&](vlmv1::ConvertPagesResponse event) {
-        const bool failed_page = event.has_page_raw();
-        if (failed_page) {
-            page_failed++;
-        } else {
-            ok++;
-        }
-        pages_finished++;
-        events.push(std::move(event));
-        if (failed_page && options.abort_on_error()) {
-            // The stream fails ABORTED now whatever happens to the rest, so
-            // stop paying for pages nobody will receive.
-            halt = true;
-        }
-    };
-
-    // Gets a page a slot and its turn at the endpoint. The slot comes first,
-    // so that a page that waits for one counts neither as in flight nor as
-    // having looked at the endpoint, and is given back while the page waits
-    // for others to tell whether the endpoint is down.
-    auto admit = [&](Lease* slot) -> EndpointWatch::Ticket {
-        for (;;) {
-            const EndpointWatch::Turn turn = endpoint_watch.await_turn(halted);
-            if (turn == EndpointWatch::Turn::kHalted || turn == EndpointWatch::Turn::kSkip) {
-                return {turn};
-            }
-            *slot = vlm_slots_.acquire(1, halted);
-            if (!*slot) {
-                return {EndpointWatch::Turn::kHalted};
-            }
-            const EndpointWatch::Ticket ticket = endpoint_watch.enter();
-            if (ticket.admitted()) {
-                return ticket;
-            }
-            slot->reset();
-        }
-    };
-
     std::vector<std::thread> workers;
     workers.reserve(concurrency);
     for (size_t i = 0; i < concurrency; i++) {
@@ -689,27 +646,13 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 // expensive half for memory: a DocTags page with pictures
                 // decodes its whole raster (up to 4 bytes per pixel, about
                 // 160 MB at the raster pixel cap) to crop from it.
-                Lease slot;
-                const EndpointWatch::Ticket ticket = admit(&slot);
-                if (ticket.turn == EndpointWatch::Turn::kSkip) {
-                    push_page(untried_page(job.image.page_no()));
+                const Lease slot = vlm_slots_.acquire(1, halted);
+                if (!slot) {
+                    continue;  // the stream stopped while the page waited
                 }
-                if (!ticket.admitted()) {
-                    continue;  // or the stream stopped while the page waited
-                }
-                if (ticket.turn == EndpointWatch::Turn::kTryOnce) {
-                    // One attempt is for the first call only: when that is
-                    // answered the endpoint is up.
-                    if (job.nemotron) {
-                        job.nemotron->later_retry = job.call.retry;
-                    }
-                    job.call.retry.max_retries = 0;
-                }
-                auto endpoint_outcome = EndpointWatch::Outcome::kNoCall;
                 vlmv1::ConvertPagesResponse event;
                 try {
-                    if (!convert_page(job, &event, &endpoint_outcome)) {
-                        endpoint_watch.leave(ticket, endpoint_outcome);
+                    if (!convert_page(job, &event)) {
                         continue;
                     }
                 } catch (const std::exception& error) {
@@ -722,24 +665,32 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                     raw->set_error(std::string("internal error converting the page: ") +
                                    error.what());
                 }
-                if (event.has_page_raw() && endpoint_failure(event.page_raw().error_code())) {
-                    // One line per page the endpoint failed: the event goes
-                    // to the caller, and the operator of this server needs
-                    // the reason too.
+                const bool failed_page = event.has_page_raw();
+                if (failed_page) {
+                    page_failed++;
                     const vlmv1::PageRaw& raw = event.page_raw();
-                    std::println(stderr, "grpc-vlm-convert: page {} failed at the endpoint: {}",
-                                 raw.page_no(), raw.error());
-                    std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
-                    if (endpoint_failed++ == 0) {
-                        first_endpoint_failure = raw.error();
+                    if (endpoint_failure(raw.error_code())) {
+                        // One line per page the endpoint failed: the event
+                        // goes to the caller, and the operator of this
+                        // server needs the reason too.
+                        std::println(stderr,
+                                     "grpc-vlm-convert: page {} failed at the endpoint: {}",
+                                     raw.page_no(), raw.error());
+                        std::lock_guard<std::mutex> lock(endpoint_failure_mutex);
+                        if (endpoint_failed++ == 0) {
+                            first_endpoint_failure = raw.error();
+                        }
                     }
+                } else {
+                    ok++;
                 }
-                push_page(std::move(event));
-                // After the event is queued, so that the page that finds the
-                // endpoint down comes before the ones that are not tried for
-                // it, and before the slot goes to a page that must know.
-                endpoint_watch.leave(ticket, endpoint_outcome);
-                slot.reset();
+                pages_finished++;
+                events.push(std::move(event));
+                if (failed_page && options.abort_on_error()) {
+                    // The stream fails ABORTED now whatever happens to the
+                    // rest, so stop paying for pages nobody will receive.
+                    halt = true;
+                }
             }
         });
     }

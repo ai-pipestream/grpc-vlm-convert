@@ -529,14 +529,21 @@ void verify_retry_schedule(ScriptableVlm& fake) {
                 "the page says what the endpoint asked for: " + waited.error);
     }
 
-    // Nor for the base delay that a shorter one is raised to.
-    call.retry.base = call.retry.max = milliseconds(60000);
-    std::tie(waited, took) = run(100, "1");
-    require(waited.failure == vlm::VlmFailure::kHttpStatus && fake.attempts == 1 &&
-                took < milliseconds(4000),
-            "a base delay past the budget is not started: " + waited.error);
-    call.retry.base = milliseconds(20);
-    call.retry.max = milliseconds(50);
+    // A 503 only guesses when it is ready: the schedule goes on without it.
+    std::tie(waited, took) = run(2, "120");
+    require(waited.ok && fake.attempts == 3 && took < milliseconds(4000),
+            "an endpoint that is ready sooner than it said answers: " + waited.error);
+
+    // Told that the endpoint is down, a call leaves it at one attempt, but
+    // only when that attempt finds it down.
+    call.give_up_when_down = [] { return true; };
+    std::tie(waited, took) = run(2, "");
+    require(!waited.ok && fake.attempts == 1 && waited.endpoint_down, "a 503 is not tried again");
+    fake.failure_status = 429;
+    std::tie(waited, took) = run(2, "");
+    fake.failure_status = 503;
+    require(waited.ok && fake.attempts == 3, "a 429 is");
+    call.give_up_when_down = nullptr;
 
     // The schedule: 20 + 40 + 50 + 50 ms, then the call gives up.
     call.timeout_seconds = 30;

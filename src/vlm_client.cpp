@@ -651,7 +651,8 @@ VlmResult generate(const VlmCall& call) {
         }
         const bool retryable = response ? retryable_status(response->status)
                                         : retryable_transport(response.error());
-        if (!retryable || retries >= policy.max_retries) {
+        if (!retryable || retries >= policy.max_retries ||
+            (result.endpoint_down && call.give_up_when_down && call.give_up_when_down())) {
             break;
         }
         std::chrono::milliseconds delay = backoff_delay(policy, retries + 1);
@@ -661,14 +662,14 @@ VlmResult generate(const VlmCall& call) {
             const auto asked = retry_after_delay(response->get_header_value("Retry-After"),
                                                  response->get_header_value("Date"),
                                                  std::chrono::system_clock::now());
-            if (asked) {
+            if (asked && *asked < guard.remaining()) {
                 delay = std::max<std::chrono::milliseconds>(*asked, policy.base);
-                if (delay >= guard.remaining()) {
-                    // The retry could never be sent: fail now instead of
-                    // holding the page's slot until the budget ends.
-                    too_long = asked;
-                    break;
-                }
+            } else if (asked && response->status == 429) {
+                // A limit that ends after the budget does: fail now instead
+                // of holding the page's slot for a retry that cannot be
+                // sent. A 5xx only guesses, and keeps the schedule above.
+                too_long = asked;
+                break;
             }
         }
         retries++;

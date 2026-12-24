@@ -1,122 +1,134 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace vlm {
 
-// What one stream has learned about its VLM endpoint, so that a dead one
-// does not cost every page its whole retry schedule.
-//
-// Pages are tried with all their retries until one finds the endpoint down.
-// The next page then waits for the ones still in flight, because an endpoint
-// that is busy generating one page may well refuse another. If any of them
-// gets another result, the endpoint is up. If none does, it counts as down:
-// pages are answered without a call, except that one page per probe interval
-// makes a single attempt, so an endpoint that comes back is found again. No
-// call that is in flight is ever cut short.
-class EndpointWatch {
-  public:
+// The calls that every stream of this process makes to one endpoint. An
+// endpoint that answers one stream is up, also for a stream it has no room
+// for.
+struct EndpointActivity {
     using Clock = std::chrono::steady_clock;
 
-    enum class Turn {
-        kTry,      // Call the endpoint, with every retry.
-        kTryOnce,  // Call it once, to see if it is back.
-        kWait,     // It may be down: a page in flight will tell.
-        kSkip,     // It is down: do not call it.
-        kHalted,   // The stream stopped while the page waited.
-    };
+    std::mutex mutex;
+    // The calls in flight, by number, and when each started.
+    std::map<uint64_t, Clock::time_point> running;
+    uint64_t next_call = 0;
+    // Calls that ended in anything but the endpoint being down.
+    uint64_t answers = 0;
+};
 
-    enum class Outcome {
-        kDown,     // It could not be reached, or it said it is not up.
-        kNotDown,  // It gave any other result.
-        kNoCall,   // The page never got as far as a call.
-    };
-
-    // What enter() gave a page, for its leave().
-    struct Ticket {
-        Turn turn = Turn::kHalted;
-        uint64_t not_down_before = 0;
-
-        // The page may call the endpoint, and must leave().
-        bool admitted() const { return turn == Turn::kTry || turn == Turn::kTryOnce; }
-    };
-
-    explicit EndpointWatch(std::chrono::milliseconds probe_interval)
-        : probe_interval_(probe_interval) {}
-
-    // Waits while a page in flight may still tell whether the endpoint is
-    // down, and returns what the page can do then. It takes no part in the
-    // watch yet, so it can still wait for a slot to call with. `halted` is
-    // polled, since nothing signals it.
-    Turn await_turn(const std::function<bool()>& halted) {
-        std::unique_lock<std::mutex> lock(mutex_);
-        for (;;) {
-            if (halted()) {
-                return Turn::kHalted;
-            }
-            const Turn turn = turn_now();
-            if (turn != Turn::kWait) {
-                return turn;
-            }
-            changed_.wait_for(lock, kPollInterval);
-        }
-    }
-
-    // Admits a page that is ready to call, unless what is known by now says
-    // that it should not. Never waits.
-    Ticket enter() {
+// One activity per endpoint, for as long as a stream uses it.
+class EndpointActivities {
+  public:
+    std::shared_ptr<EndpointActivity> of(const std::string& origin) {
         std::lock_guard<std::mutex> lock(mutex_);
-        const Ticket ticket{turn_now(), not_down_};
-        if (ticket.admitted()) {
-            in_flight_++;
+        std::erase_if(known_, [](const auto& entry) { return entry.second.expired(); });
+        std::shared_ptr<EndpointActivity> activity = known_[origin].lock();
+        if (!activity) {
+            activity = std::make_shared<EndpointActivity>();
+            known_[origin] = activity;
         }
-        return ticket;
-    }
-
-    void leave(const Ticket& ticket, Outcome outcome) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            in_flight_--;
-            if (outcome == Outcome::kNotDown) {
-                not_down_++;
-                failing_ = false;
-            } else if (outcome == Outcome::kDown && ticket.not_down_before == not_down_) {
-                // Another page's result from the same time says more: the
-                // endpoint was up, and only had no room for this page.
-                failing_ = true;
-                next_probe_ = Clock::now() + probe_interval_;
-            }
-        }
-        changed_.notify_all();
+        return activity;
     }
 
   private:
-    Turn turn_now() const {
-        if (!failing_) {
-            return Turn::kTry;
-        }
-        if (in_flight_ > 0) {
-            return Turn::kWait;
-        }
-        return Clock::now() < next_probe_ ? Turn::kSkip : Turn::kTryOnce;
+    std::mutex mutex_;
+    std::map<std::string, std::weak_ptr<EndpointActivity>> known_;
+};
+
+// Tells one stream when to stop repeating the whole retry schedule against a
+// dead endpoint.
+//
+// Every page calls the endpoint. Once enough calls in a row have found it
+// down after all their retries, the others make no more retries while it is
+// down, so each costs one refused attempt. The first other result, of any
+// stream, brings the retries back.
+//
+// Enough is one call per page the stream converts at once. A stream that has
+// had an answer waits kPatience times as long: its pages would be missing
+// from a document that otherwise converted, and an endpoint that was up is
+// likely to be restarting.
+class EndpointWatch {
+  public:
+    using Clock = EndpointActivity::Clock;
+
+    static constexpr size_t kPatience = 4;
+    // How much longer than a failed call another one must have been in
+    // flight to be taken for one that the endpoint is working on. Calls that
+    // fail together also start together.
+    static constexpr auto kOlder = std::chrono::seconds(1);
+
+    struct Call {
+        uint64_t number = 0;
+        uint64_t answers_before = 0;
+    };
+
+    EndpointWatch(std::shared_ptr<EndpointActivity> activity, size_t pages_at_once)
+        : activity_(std::move(activity)), wave_(pages_at_once) {}
+
+    Call begin(Clock::time_point now = Clock::now()) {
+        std::lock_guard<std::mutex> lock(activity_->mutex);
+        const Call call{activity_->next_call++, activity_->answers};
+        activity_->running.emplace(call.number, now);
+        return call;
     }
 
-    static constexpr auto kPollInterval = std::chrono::milliseconds(50);
+    // `down` is empty for a call that says nothing about the endpoint, such
+    // as one that was cancelled.
+    void end(const Call& call, std::optional<bool> down) {
+        std::lock_guard<std::mutex> lock(activity_->mutex);
+        const auto ended = activity_->running.extract(call.number);
+        if (!down) {
+            return;
+        }
+        if (!*down) {
+            activity_->answers++;
+            answered_ = true;
+            return;
+        }
+        forget_failures_before_an_answer();
+        if (call.answers_before != activity_->answers) {
+            return;  // It was up, and only had no room for this call.
+        }
+        if (!activity_->running.empty() &&
+            activity_->running.begin()->second + kOlder <= ended.mapped()) {
+            return;  // It may be busy with the older one.
+        }
+        failures_++;
+    }
 
-    const std::chrono::milliseconds probe_interval_;
-    std::mutex mutex_;
-    std::condition_variable changed_;
-    size_t in_flight_ = 0;
-    // How many pages got a result other than that the endpoint is down.
-    uint64_t not_down_ = 0;
-    // The last result was that the endpoint is down.
-    bool failing_ = false;
-    Clock::time_point next_probe_{};
+    // Whether a call that has just found the endpoint down should leave it at
+    // that.
+    bool is_down() {
+        std::lock_guard<std::mutex> lock(activity_->mutex);
+        forget_failures_before_an_answer();
+        return failures_ >= (answered_ ? kPatience : 1) * wave_;
+    }
+
+  private:
+    void forget_failures_before_an_answer() {
+        if (seen_answers_ != activity_->answers) {
+            seen_answers_ = activity_->answers;
+            failures_ = 0;
+        }
+    }
+
+    const std::shared_ptr<EndpointActivity> activity_;
+    const size_t wave_;
+    // The rest is guarded by the activity's mutex.
+    bool answered_ = false;
+    uint64_t seen_answers_ = 0;
+    // Calls since the last answer that found the endpoint down.
+    size_t failures_ = 0;
 };
 
 }  // namespace vlm

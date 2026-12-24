@@ -76,6 +76,9 @@ struct FakeVlm {
     std::atomic<long> calls{0};
     // Answers every page as FAIL does.
     std::atomic<bool> fail_all{false};
+    // More requests at once than this are answered as FAIL is; 0 is no
+    // limit.
+    std::atomic<int> capacity{0};
     // The most recent request body, for wire-level assertions (stop
     // strings, max_tokens). Guarded: the handler runs on the server
     // thread.
@@ -137,6 +140,11 @@ struct FakeVlm {
             require(url.starts_with(prefix), "image arrives as a data URL");
             const std::string png = base64_decode(url.substr(prefix.size()));
 
+            if (capacity > 0 && open > capacity) {
+                response.status = 503;
+                response.set_header("Retry-After", "3600");
+                return;
+            }
             if (png.contains("HOLD")) {
                 // Parks like a model still generating, until released or
                 // until the caller hangs up (which it records).
@@ -275,6 +283,14 @@ struct FakeVlm {
         hold_released = true;  // never park a held page on the teardown path
         server.stop();
         thread.join();
+    }
+
+    // A failed check leaves without stop(), and a thread that is still
+    // joinable would end the process before the check is reported.
+    ~FakeVlm() {
+        if (thread.joinable()) {
+            stop();
+        }
     }
 
     std::string endpoint() const { return "http://127.0.0.1:" + std::to_string(port); }

@@ -533,28 +533,31 @@ The HTTP client retries a page's VLM call up to 8 times
 transport failures (connection refused while the VLM server starts). A
 model that is loading needs far longer than a few quick retries, so the
 wait starts at 0.5 s and doubles up to 10 s, about 45 s in total. A reply's
-`Retry-After` (seconds, or an HTTP date in the form servers must send, read against the reply's own
-`Date`) replaces that wait, and is never shorter than the first one; when
-it does not fit what is left of the page's budget the page fails at once
-instead of holding its in-flight slot. Other statuses, and 200s that do
-not parse, fail without a retry, so a persistently failing page
-surfaces as a failed `PageRaw` after 9 attempts total.
+`Retry-After` (seconds, or an HTTP date in the form servers must send, read
+against the reply's own `Date`) replaces that wait, and is never shorter
+than the first one. When it does not fit what is left of the page's budget,
+a 429 fails the page at once instead of holding its in-flight slot, and a
+5xx keeps the schedule. Other statuses, and 200s that do not parse, fail
+without a retry, so a persistently failing page surfaces as a failed
+`PageRaw` after 9 attempts total.
 
-A dead endpoint does not cost that schedule once per page. When a page
-finds it down (no connection, or 502, 503 or 504, on the last attempt),
-the pages after it wait for the ones still in flight, because an endpoint
-that generates one page may refuse another. If one of those gets any other
-result, the endpoint is up. If none does, the next pages are answered
-without a call: a `PageRaw` with `PAGE_ERROR_CODE_ENDPOINT_UNREACHABLE`
-that says the page was not tried. Every `GRPC_VLM_RETRY_MAX_MS` one page
-makes a single attempt, and when that finds the endpoint up all pages are
-tried again. A page that waits for an in-flight slot is not in flight yet:
-it learns what the others found before it calls. The later calls of a
-Nemotron double or triple pass follow the same rule: when one finds the
-endpoint down, the page's remaining crops are not tried and the page keeps
-the text it has, with the pass's warning. A call in flight is never cut for this. A 429, a 500, a
-refusal, a connection lost during a call or an answer that takes too long
-is not taken for a dead endpoint.
+A dead endpoint does not cost that schedule once per page
+(`service/endpoint_watch.h`). Every page calls the endpoint. When as many
+calls in a row as the stream converts pages at once have found it down (no
+connection, or 502, 503 or 504, on the last attempt), the others make no
+more retries while it is down: each costs one refused attempt. The first
+other result brings the retries back, so a page that always fails costs
+only itself, and an endpoint that comes back is found by the next page. A
+stream that has had an answer takes four times as many failed calls, about
+3 minutes with the defaults, because its pages would be missing from a
+document that otherwise converted.
+
+An endpoint that is busy refuses pages too. So a failed call does not count
+when the endpoint answered any stream of this process meanwhile, or when an
+older call to it is still in flight. The calls of a Nemotron double or
+triple pass count like page calls. A 429, a 500, a refusal, a connection
+lost during a call or an answer that takes too long is not taken for a dead
+endpoint.
 
 A 200 is read
 the way docling #5091 reads one: a non-empty `choices[0].message.refusal`
@@ -700,8 +703,9 @@ other than DocLang is `INVALID_ARGUMENT`.
   client test counts the attempts), with test backoff pinned to zero.
 - The retry schedule: `Retry-After` in seconds and as a date, one past
   the budget, the attempts and the time a persistent 503 costs. A dead
-  endpoint is found by the first pages of a ten-page stream and not called
-  for the rest; one that is busy, loses a connection or comes back is.
+  endpoint is found by the first pages of a ten-page stream and tried once
+  for each of the rest; one bad page, an endpoint busy with another stream
+  and one that comes back leave the other pages their retries.
 - No endpoint configured → `FAILED_PRECONDITION`.
 - Every way a page fails carries its `PageErrorCode`, an HTTP error its
   `endpoint_error`; a stream whose pages all failed at the endpoint
