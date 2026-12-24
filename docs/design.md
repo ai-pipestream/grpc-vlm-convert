@@ -620,14 +620,20 @@ waiters are served in arrival order.
 - **The server's budget** counts images only, until they are answered.
   Were unread answers in it too, a few clients that do not read would stop
   the streams of all others. The page a stream has read and holds until
-  there is room is in neither budget, so each stream can have one more
+  there is room is not counted here yet, so each stream can have one more
   image (up to `GRPC_VLM_MAX_PAGE_BYTES`) in memory.
 
 `POST /v1/convert` answers with one body, so its events are "written" into
 that body, which gives their share back at once. Every converted page is
-then in memory until the last one is done, and once more while the body is
-printed. Only `GRPC_VLM_MAX_PAGES` limits that. `/v1/convert/stream` writes
-to the connection and is held back like gRPC.
+then in memory until the last one is done, and takes up to about four times
+the size of the answers while the body is printed: 512 pages of 1 MB each
+held 1 GB, and 3.9 GB at the end. Only `GRPC_VLM_MAX_PAGES` limits that.
+
+`/v1/convert/stream` writes to the connection, so a client that reads slowly
+holds the conversion back as with gRPC. When a write waits for five seconds,
+the HTTP library's limit, the client is taken for gone: its conversion stops
+and the body breaks off without the trailer. A client that has to pause
+longer uses gRPC.
 
 A client must read events while it uploads. One that uploads a whole
 document first stops its own stream once the unread answers fill the

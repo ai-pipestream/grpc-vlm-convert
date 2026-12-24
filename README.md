@@ -112,7 +112,8 @@ hand, and a field the request message does not have is refused (400).
 
 `POST /v1/convert` runs a whole conversion and returns every stream event
 in order. The server keeps them all in memory until the last page is done;
-use `/v1/convert/stream` for long documents:
+use `/v1/convert/stream` for long documents, and keep reading it: a client
+that takes nothing for five seconds is cut off.
 
 ```sh
 curl -s http://localhost:50059/v1/convert -d '{
