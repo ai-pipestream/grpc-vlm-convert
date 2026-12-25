@@ -599,26 +599,47 @@ via `set_retry_backoff_base_ms`.
 ### Back-pressure and stopping
 
 A page is admitted to the model queue (its `PageStarted` goes out) only
-when its bytes fit two budgets: the stream's
+when it fits two budgets: the stream's
 (`GRPC_VLM_MAX_STREAM_BUFFERED_BYTES`) and the server's
-(`GRPC_VLM_MAX_BUFFERED_BYTES`), both counting pages read but not yet
-answered, queued or in flight. Until it fits, the read loop holds the
-page and reads nothing more, so gRPC flow control holds a client that
-sends faster than the model answers; waiters are served in arrival
-order. The event queue is deliberately not bounded: a client that
-uploads every page before reading any event (gRParse does) would
-otherwise deadlock against it. It holds at most two events per page for
-at most `max_pages` pages, but **the bytes of queued output are not
-bounded**: both budgets count input PNG bytes only and are given back
-once a page is mapped, so finished `PageDocument`s (text, tables, inline
-picture crops) wait in server memory for as long as the client does not
-read them. A client must read events concurrently with uploading pages;
-one that uploads a whole document first makes the server hold the whole
-converted document. Bounding output (for example, a page keeps its
-stream lease until the writer hands its event to `Write`, so an unread
-stream stops admitting pages) is the follow-up once gRParse reads
-concurrently; done before that, it would deadlock gRParse, which writes
-every page before reading any response.
+(`GRPC_VLM_MAX_BUFFERED_BYTES`). Until it fits, the read loop holds the
+page and reads nothing more, so gRPC flow control holds the client back;
+waiters are served in arrival order.
+
+- **The stream's budget** counts a page until its answer is written to the
+  client: first at the size of its image, then at the size of the answer
+  in memory. Nobody knows that size in advance, so until the answer is
+  there a page counts as `GRPC_VLM_MAX_PAGE_CROP_BYTES` at least. In a
+  small budget that would leave workers idle, so there the least is a
+  sixteenth of the budget, or a share that leaves every worker two pages
+  when that is less. An answer larger than its page counted for is not
+  held back, and takes the stream over its budget by the difference. That
+  holds for every page already let in: about 42 with the defaults, and in
+  a small budget 16 or twice the concurrency. So an unread stream whose
+  answers take 6.5 MB each held 260 MiB with the default budget of
+  128 MiB, and 792 MiB at a concurrency of 64.
+- **The server's budget** counts images only, until they are answered.
+  Were unread answers in it too, a few clients that do not read would stop
+  the streams of all others. The page a stream has read and holds until
+  there is room is not counted here yet, so each stream can have one more
+  image (up to `GRPC_VLM_MAX_PAGE_BYTES`) in memory.
+
+`POST /v1/convert` answers with one body, so its events are "written" into
+that body, which gives their share back at once. Every converted page is
+then in memory until the last one is done, and takes up to about four times
+the size of the answers while the body is printed: 512 pages of 1 MB each
+held 1 GB, and 3.9 GB at the end. Only `GRPC_VLM_MAX_PAGES` limits that.
+
+`/v1/convert/stream` writes to the connection, so a client that reads slowly
+holds the conversion back as with gRPC. When a write waits for five seconds,
+the HTTP library's limit, the client is taken for gone: its conversion stops
+and the body breaks off without the trailer. A client that has to pause
+longer uses gRPC.
+
+A client must read events while it uploads. One that uploads a whole
+document first stops its own stream once the unread answers fill the
+budget: the server reads no more pages, and the client's writes wait until
+it reads or its deadline passes. gRPC itself holds one more written event per
+stream, and what the client's flow-control window takes.
 
 Every page also takes one of the server's `GRPC_VLM_MAX_INFLIGHT`
 slots for its VLM call and keeps it while the answer is mapped, so many

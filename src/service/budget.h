@@ -14,7 +14,7 @@ namespace vlm {
 class Lease;
 
 // A counting budget with first-come, first-served blocking acquisition:
-// bytes of page images for the buffer caps, call slots for the in-flight
+// bytes of pages for the buffer caps, call slots for the in-flight
 // cap. Waiters queue in arrival order, so a large page is not starved by a
 // run of small ones, and a waiter whose stream stops leaves the line
 // instead of parking an RPC thread nobody is waiting on.
@@ -45,6 +45,18 @@ class Budget {
 
   private:
     friend class Lease;
+
+    // Moves a lease of `held` to `wanted` without waiting, past the capacity
+    // if it must: nobody new gets in until that is given back.
+    size_t exchange(size_t held, size_t wanted) {
+        wanted = std::max<size_t>(wanted, 1);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            used_ = used_ - held + wanted;
+        }
+        changed_.notify_all();
+        return wanted;
+    }
 
     void release(size_t amount) {
         {
@@ -84,6 +96,16 @@ class Lease {
     ~Lease() { reset(); }
 
     explicit operator bool() const { return budget_ != nullptr; }
+
+    // Holds `amount` from now on. For a holder that learns what it really
+    // takes only once it has it: it never waits, so it cannot deadlock
+    // against others that hold a share too, and the budget may end up over
+    // its capacity.
+    void resize(size_t amount) {
+        if (budget_ != nullptr) {
+            amount_ = budget_->exchange(amount_, amount);
+        }
+    }
 
     void reset() {
         if (budget_ != nullptr) {
