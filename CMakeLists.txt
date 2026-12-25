@@ -184,6 +184,7 @@ if(BUILD_TESTING)
     nemotron-multipass-test
     nemotron-passes-test
     otsl-mapper-test
+    output-queue-test
     vlm-client-test
     vlm-convert-service-test
     vlm-golden-test)

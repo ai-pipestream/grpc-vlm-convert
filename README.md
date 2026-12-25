@@ -84,8 +84,8 @@ Configuration is entirely `GRPC_VLM_*` environment variables:
 | `GRPC_VLM_MAX_PAGE_BYTES` | `33554432` | Per-page PNG cap. A larger page fails alone (a `PageRaw` with `PAGE_ERROR_CODE_PAGE_TOO_LARGE`, never sent to the endpoint) and the stream goes on; `abort_on_error` still ends it. gRPC itself refuses a request message over 64 MiB, which ends the stream `RESOURCE_EXHAUSTED` |
 | `GRPC_VLM_MAX_PAGES` | `512` | Per-stream page cap (`RESOURCE_EXHAUSTED`) |
 | `GRPC_VLM_MAX_PAGE_CROP_BYTES` | `3145728` | Bytes of picture crops one `PageDocument` carries inline, counted as the PNG bytes in `ImageRef.data`, so a picture-heavy page stays under the 4 MiB receive limit gRPC clients default to. (Crops used to ride as base64 `data:` URIs and the cap counted the URI text, so the same number now admits about a third more image.) Once a crop would cross it, that picture and the page's later ones go without an image and the page carries a `PAGE_WARNING_CODE_PICTURE_IMAGES_SKIPPED` warning. At least 1024 |
-| `GRPC_VLM_MAX_STREAM_BUFFERED_BYTES` | 4 × `GRPC_VLM_MAX_PAGE_BYTES` | Bytes of page images one stream may hold read but not yet answered (queued or in flight). At the cap the server stops reading that stream, so gRPC flow control holds the client back. At least `GRPC_VLM_MAX_PAGE_BYTES`. Converted pages the client has not read yet are not counted and not bounded: read events while uploading (see `docs/design.md`) |
-| `GRPC_VLM_MAX_BUFFERED_BYTES` | 16 × `GRPC_VLM_MAX_PAGE_BYTES` | The same bound across every stream on both transports. At least `GRPC_VLM_MAX_PAGE_BYTES` |
+| `GRPC_VLM_MAX_STREAM_BUFFERED_BYTES` | 4 × `GRPC_VLM_MAX_PAGE_BYTES` | Bytes one stream may hold: page images read but not yet answered, and converted pages the client has not taken. At the cap the server stops reading that stream, so gRPC flow control holds the client back. So read events while uploading: a client that sends a long document first and reads only then waits until its deadline. A page counts as `GRPC_VLM_MAX_PAGE_CROP_BYTES` at least until its answer is there, in a small budget as a sixteenth of the budget (less with a high `GRPC_VLM_CONCURRENCY`). Answers larger than that can take a stream over the cap, each page already let in by its difference (`docs/design.md`, Back-pressure, has numbers). `POST /v1/convert` answers with one body, so there every converted page is held until the last one is done, and only `GRPC_VLM_MAX_PAGES` limits that. At least `GRPC_VLM_MAX_PAGE_BYTES` |
+| `GRPC_VLM_MAX_BUFFERED_BYTES` | 16 × `GRPC_VLM_MAX_PAGE_BYTES` | Bytes of page images let in but not yet answered, across every stream on both transports. Converted pages are not counted here, so a client that does not read holds up only its own stream. Nor is the one page each stream may have read that waits for room. At least `GRPC_VLM_MAX_PAGE_BYTES` |
 | `GRPC_VLM_VLM_TIMEOUT_SECONDS` | `300` | Wall-clock budget for one page's whole VLM call: every attempt and every retry backoff spend from it, and an endpoint that drips bytes cannot stretch it. A cancelled stream or an expired client deadline ends the call sooner, mid-attempt included |
 | `GRPC_VLM_MAX_RETRIES` | `8` | Attempts after the first one, on HTTP 429/500/502/503/504 and when no connection can be made. A reply's `Retry-After` sets the wait before the next one; without it the wait starts at `GRPC_VLM_RETRY_BASE_MS` and doubles up to `GRPC_VLM_RETRY_MAX_MS`, about 45 s in total with the defaults. A 429 whose `Retry-After` does not fit the rest of the page's budget fails the page at once. At most 1000. Once the endpoint is found down (`docs/design.md`, Retries), pages make one attempt each until it answers again |
 | `GRPC_VLM_RETRY_BASE_MS` | `500` | The wait before the first retry, in milliseconds. 1 to 3600000 |
@@ -111,7 +111,9 @@ response a `ConvertHttpResponse`. No JSON is assembled or taken apart by
 hand, and a field the request message does not have is refused (400).
 
 `POST /v1/convert` runs a whole conversion and returns every stream event
-in order:
+in order. The server keeps them all in memory until the last page is done;
+use `/v1/convert/stream` for long documents, and keep reading it: a client
+that takes nothing for five seconds is cut off.
 
 ```sh
 curl -s http://localhost:50059/v1/convert -d '{

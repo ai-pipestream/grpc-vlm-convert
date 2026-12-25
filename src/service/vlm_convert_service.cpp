@@ -151,12 +151,30 @@ struct PageJob {
     // The model has a density router (Granite Docling v2 500M), so a page
     // nobody names a route for is reported.
     bool density_router = false;
-    // The page's share of the stream's and the process's buffer budgets,
-    // given back when the job is destroyed: once its answer is mapped, or
-    // when a halted stream skips it.
-    Lease stream_bytes;
+    // The page's share of the process's buffer budget, given back when the
+    // job is destroyed: once its answer is mapped, or when a halted stream
+    // skips it.
     Lease process_bytes;
+    // Its share of the stream's budget, which goes on to the answer.
+    Lease stream_bytes;
 };
+
+// An event on its way to the client, with the share of the stream's budget
+// that a page's answer holds until it is written.
+struct Outbound {
+    vlmv1::ConvertPagesResponse event;
+    Lease stream_bytes;
+};
+
+// What a page takes of its stream's budget before its answer is there: its
+// image, and at least what an answer full of picture crops comes to, because
+// a small image can have a large answer. A small budget still has room for
+// several pages, so that the workers do not run dry.
+size_t page_share(size_t image_bytes, const Config& config, size_t concurrency) {
+    const size_t pages = std::max<size_t>(16, 2 * concurrency);
+    return std::max(image_bytes, std::min(config.max_page_crop_bytes,
+                                          config.max_stream_buffered_bytes / pages));
+}
 
 }  // namespace
 
@@ -308,20 +326,16 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     // Pages are bounded by bytes: the read loop admits a page only when it
     // fits this stream's budget and the process-wide one, and holds it
     // (reading nothing more) until it does. The job queue is therefore
-    // bounded by the leases its jobs carry. The event queue is not bounded
-    // on purpose: a client that uploads every page before it reads a single
-    // event (gRParse does) would otherwise deadlock against a full event
-    // queue. Its count is capped at two events per page for at most
-    // max_pages pages, but its bytes are not: the budgets count input PNG
-    // bytes only and are given back once a page is mapped, so finished
-    // PageDocuments (text, tables, picture crops) pile up here for as long
-    // as the client does not read. Clients must read events while they
-    // upload. Bounding this queue (say, a page keeps its stream lease until
-    // the writer hands its event to Write) is the follow-up once gRParse
-    // reads concurrently; doing it now would deadlock gRParse.
+    // bounded by the leases its jobs carry, and so is the event queue: a
+    // page keeps its stream lease, now at the size of its answer, until the
+    // writer has written it. A client that does not read its answers thus
+    // stops its own stream, and must read while it uploads. The process
+    // lease ends with the mapping: held any longer, a few such clients
+    // would stop everybody else's streams too. (POST /v1/convert "writes"
+    // into its one answer body, so there the answers are not bounded.)
     Budget stream_bytes(config_.max_stream_buffered_bytes);
     Channel<PageJob> jobs;
-    Channel<vlmv1::ConvertPagesResponse> events;
+    Channel<Outbound> events;
     std::atomic<uint32_t> started{0};
     std::atomic<uint32_t> ok{0};
     std::atomic<uint32_t> page_failed{0};
@@ -351,7 +365,6 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         // pluck turned away can fail a real Read), so the workers and the
         // watchdogs of their VLM calls read `halt` instead.
         auto next_check = std::chrono::steady_clock::now();
-        vlmv1::ConvertPagesResponse event;
         for (;;) {
             if (cancelled != nullptr && std::chrono::steady_clock::now() >= next_check) {
                 if (cancelled()) {
@@ -361,12 +374,12 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                 }
                 next_check = std::chrono::steady_clock::now() + kCancelPollInterval;
             }
-            const auto popped = events.pop_for(&event, kCancelPollInterval);
-            if (popped == Channel<vlmv1::ConvertPagesResponse>::Popped::kClosed) {
+            Outbound next;  // its lease ends with this turn, once it is written
+            const auto popped = events.pop_for(&next, kCancelPollInterval);
+            if (popped == Channel<Outbound>::Popped::kClosed) {
                 return;
             }
-            if (popped == Channel<vlmv1::ConvertPagesResponse>::Popped::kValue &&
-                !write(event)) {
+            if (popped == Channel<Outbound>::Popped::kValue && !write(next.event)) {
                 client_gone = true;  // consumer gone
                 halt = true;
                 return;
@@ -620,7 +633,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
     for (size_t i = 0; i < concurrency; i++) {
         workers.emplace_back([&] {
             for (;;) {
-                // A fresh job per page: its budget leases and its raster
+                // A fresh job per page: its process lease and its raster
                 // are given back the moment the page is done or skipped,
                 // not when the next page arrives.
                 PageJob job;
@@ -677,7 +690,8 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                     ok++;
                 }
                 pages_finished++;
-                events.push(std::move(event));
+                job.stream_bytes.resize(event.SpaceUsedLong());
+                events.push({std::move(event), std::move(job.stream_bytes)});
                 if (failed_page && options.abort_on_error()) {
                     // The stream fails ABORTED now whatever happens to the
                     // rest, so stop paying for pages nobody will receive.
@@ -738,7 +752,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             started++;
             vlmv1::ConvertPagesResponse started_event;
             started_event.mutable_page_started()->set_page_no(image.page_no());
-            events.push(std::move(started_event));
+            events.push({std::move(started_event), Lease()});
             vlmv1::ConvertPagesResponse failed_event;
             auto* raw = failed_event.mutable_page_raw();
             raw->set_page_no(image.page_no());
@@ -748,7 +762,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
                            " byte cap (GRPC_VLM_MAX_PAGE_BYTES); send a smaller raster");
             page_failed++;
             pages_finished++;
-            events.push(std::move(failed_event));
+            events.push({std::move(failed_event), Lease()});
             if (options.abort_on_error()) {
                 halt = true;
             }
@@ -765,7 +779,8 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         // nothing more is read, so the transport's flow control holds the
         // client back.
         const size_t bytes = image.png().size();
-        Lease stream_lease = stream_bytes.acquire(bytes, halted);
+        Lease stream_lease =
+            stream_bytes.acquire(page_share(bytes, config_, concurrency), halted);
         Lease process_lease = stream_lease ? buffered_bytes_.acquire(bytes, halted) : Lease();
         if (!process_lease) {
             break;  // the stream stopped while the page waited
@@ -774,7 +789,7 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
         started++;
         vlmv1::ConvertPagesResponse event;
         event.mutable_page_started()->set_page_no(image.page_no());
-        events.push(std::move(event));
+        events.push({std::move(event), Lease()});
 
         VlmCall call{.endpoint = endpoint,
                      .model = model,
@@ -805,8 +820,8 @@ grpc::Status VlmConvertServiceImpl::ConvertPagesCore(
             .model = model,
             .nemotron = nemotron,
             .density_router = density_router,
-            .stream_bytes = std::move(stream_lease),
             .process_bytes = std::move(process_lease),
+            .stream_bytes = std::move(stream_lease),
         });
     }
     if (!status.ok()) {
